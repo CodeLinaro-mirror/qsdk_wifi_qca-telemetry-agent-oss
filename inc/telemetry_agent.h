@@ -22,6 +22,7 @@
 #include <linux/proc_fs.h>
 #include <linux/device.h>
 #include <linux/debugfs.h>
+#include <linux/average.h>
 #include <telemetry_agent_wifi_driver_if.h>
 #include "../inc/telemetry_agent_app_if.h"
 
@@ -43,6 +44,52 @@ agent and APP */
 
 #define MAX_PDEV_LINKS_DB 3
 #define MAX_SOCS_DB 5
+
+
+#define WLAN_EXT_RATE_LINK_CACHE_SIZE        10
+#define WLAN_EXT_RATE_LINK_PPDU_TYPE_MAX     4
+#define WLAN_EXT_RATE_LINK_BW_BUCKET_MAX     5
+#define WLAN_EXT_RATE_LINK_SNR_ANT_MAX       8
+#define WLAN_EXT_RATE_LINK_SNR_BW_SUBBAND_MAX 16
+#define WLAN_EXT_RATE_LINK_PUNC_BW_MAX       5
+#define WLAN_EXT_RATE_LINK_INVALID_CACHE_IDX 0xFFFFFFFF
+
+
+#define EXT_RATE_LINK_FLUSH_TX_RATE   BIT(0)
+#define EXT_RATE_LINK_FLUSH_RX_RATE   BIT(1)
+#define EXT_RATE_LINK_FLUSH_TX_LINK   BIT(2)
+#define EXT_RATE_LINK_FLUSH_RX_LINK   BIT(3)
+#define EXT_RATE_LINK_FLUSH_AVG_RATE  BIT(4)
+#define EXT_RATE_LINK_FLUSH_ALL       (BIT(0) | BIT(1) | BIT(2) | BIT(3) | BIT(4))
+#define EXT_RATE_LINK_OVERFLOW_CHECK  (1U << 31)
+
+
+#define EXT_RATE_LINK_TYPE_TX_RATE    1
+#define EXT_RATE_LINK_TYPE_RX_RATE    2
+#define EXT_RATE_LINK_TYPE_SOJOURN    3
+#define EXT_RATE_LINK_TYPE_TX_LINK    4
+#define EXT_RATE_LINK_TYPE_RX_LINK    5
+#define EXT_RATE_LINK_TYPE_AVG_RATE   6
+#define EXT_RATE_LINK_TYPE_ON_DEMAND  7
+
+
+#define QCA_WLAN_VENDOR_ATTR_PEER_STATS_CACHE_TYPE        1
+#define QCA_WLAN_VENDOR_ATTR_PEER_STATS_CACHE_PEER_MAC    2
+#define QCA_WLAN_VENDOR_ATTR_PEER_STATS_CACHE_DATA        3
+#define QCA_WLAN_VENDOR_ATTR_PEER_STATS_CACHE_PEER_COOKIE 4
+#define QCA_WLAN_VENDOR_ATTR_PEER_STATS_CACHE_PAD         5
+#define QCA_NL80211_VENDOR_SUBCMD_PEER_STATS_CACHE_FLUSH  178
+#define QCA_NL80211_VENDOR_SUBCMD_PEER_STATS_FLUSH_INDEX  29
+#define QCA_NL80211_VENDOR_ID                             0x001374
+
+
+#define WLAN_RSSI_EWMA_PRECISION 10
+#define WLAN_RSSI_EWMA_WEIGHT    8
+#define WLAN_RSSI_EWMA_OFFSET    100
+#define WLAN_SNR_CHAIN_INVAL     ((s8)0x80)
+
+#define DP_ATH_RATE_EP_MULTIPLIER 128U
+#define DP_ATH_RATE_OUT(x)        ta_dp_ath_rate_out(x)
 
 #define MAC_ADDR_EQ(a1, a2)   (memcmp(a1, a2, 6) == 0)
 
@@ -116,6 +163,150 @@ struct agent_telemetry_peer_tx_ext_stats {
 	struct agent_peer_sla_threshold peer_tx_stats_threshold;
 };
 
+struct wlan_rate_avg {
+	uint64_t sum_mbps;
+	uint64_t num_mpdu;
+	uint32_t num_ppdu;
+	uint32_t num_ppdu_success;
+	uint32_t num_snr;
+	int32_t  sum_snr;
+	uint32_t num_retry;
+	uint32_t avg_mbps;
+	int32_t  avg_snr;
+	uint32_t psr;
+};
+
+struct wlan_tx_rate_stats_slot {
+	uint32_t ratecode;
+	uint32_t rate;
+	uint32_t mpdu_success;
+	uint32_t mpdu_attempts;
+	uint32_t num_ppdus;
+	uint32_t num_msdus;
+	uint32_t num_bytes;
+	uint32_t num_retries;
+};
+
+struct wlan_peer_tx_rate_stats {
+	struct wlan_tx_rate_stats_slot slots[WLAN_EXT_RATE_LINK_CACHE_SIZE];
+	uint32_t cur_rate;
+	uint8_t  cur_cache_idx;
+};
+
+DECLARE_EWMA(ack_rssi, WLAN_RSSI_EWMA_PRECISION, WLAN_RSSI_EWMA_WEIGHT)
+DECLARE_EWMA(ack_snr, 0, WLAN_RSSI_EWMA_WEIGHT)
+DECLARE_EWMA(avg_rssi, WLAN_RSSI_EWMA_PRECISION, WLAN_RSSI_EWMA_WEIGHT)
+DECLARE_EWMA(avg_snr, 0, WLAN_RSSI_EWMA_WEIGHT)
+DECLARE_EWMA(su_rssi, WLAN_RSSI_EWMA_PRECISION, WLAN_RSSI_EWMA_WEIGHT)
+DECLARE_EWMA(su_snr, 0, WLAN_RSSI_EWMA_WEIGHT)
+DECLARE_EWMA(snr_chain, 0, WLAN_RSSI_EWMA_WEIGHT)
+DECLARE_EWMA(sojourn_agg, 10, 8)
+
+struct wlan_rx_rate_stats_slot {
+	uint32_t ratecode;
+	uint32_t rate;
+	uint32_t num_bytes;
+	uint32_t num_msdus;
+	uint32_t num_mpdus;
+	uint32_t num_ppdus;
+	uint32_t num_retries;
+	uint32_t num_sgi;
+	struct ewma_avg_rssi avg_rssi_ewma;
+	struct ewma_avg_snr avg_snr_ewma;
+	struct ewma_snr_chain snr_chain_ewma[WLAN_EXT_RATE_LINK_SNR_ANT_MAX]
+					     [WLAN_EXT_RATE_LINK_SNR_BW_SUBBAND_MAX];
+};
+
+struct wlan_peer_rx_rate_stats {
+	struct wlan_rx_rate_stats_slot slots[WLAN_EXT_RATE_LINK_CACHE_SIZE];
+	uint32_t cur_rate;
+	uint8_t  cur_cache_idx;
+};
+
+struct wlan_bw_stats {
+	uint32_t usage_total;
+	uint32_t usage_counter[WLAN_EXT_RATE_LINK_BW_BUCKET_MAX];
+	uint16_t usage_avg;
+	uint16_t usage_max;
+};
+
+struct wlan_punc_bw_stats {
+	uint32_t usage_packets[WLAN_EXT_RATE_LINK_PUNC_BW_MAX];
+	uint16_t usage_avg;
+	uint8_t  usage_max;
+	uint8_t  pad;
+};
+
+struct wlan_tx_link_stats {
+	uint64_t bytes;
+	uint32_t num_ppdus;
+	uint32_t phy_rate_lpf_avg_su;
+	uint32_t phy_rate_actual_su;
+	uint32_t phy_rate_lpf_avg_mu;
+	uint32_t phy_rate_actual_mu;
+	uint32_t ofdma_usage;
+	uint32_t mu_mimo_usage;
+	uint32_t mpdu_failed;
+	uint32_t mpdu_success;
+	int32_t  ack_rssi_avg;
+	int32_t  ack_snr_avg;
+	struct wlan_bw_stats bw;
+	struct wlan_punc_bw_stats punc_bw;
+	uint8_t  pkt_error_rate;
+	bool     has_ack_rssi;
+	bool     has_ack_snr;
+	struct ewma_ack_rssi ack_rssi_ewma;
+	struct ewma_ack_snr ack_snr_ewma;
+};
+
+struct wlan_rx_link_stats {
+	uint64_t bytes;
+	uint32_t num_ppdus;
+	uint32_t phy_rate_lpf_avg_su;
+	uint32_t phy_rate_actual_su;
+	uint32_t phy_rate_lpf_avg_mu;
+	uint32_t phy_rate_actual_mu;
+	uint32_t ofdma_usage;
+	uint32_t mu_mimo_usage;
+	uint32_t mpdu_retries;
+	uint32_t num_mpdus;
+	uint32_t mpdu_fcs_err;
+	int32_t  su_rssi_avg;
+	int32_t  su_snr_avg;
+	struct wlan_bw_stats bw;
+	struct wlan_punc_bw_stats punc_bw;
+	uint8_t  pkt_error_rate;
+	bool     has_su_rssi;
+	bool     has_su_snr;
+	struct ewma_su_rssi su_rssi_ewma;
+	struct ewma_su_snr su_snr_ewma;
+};
+
+static inline uint32_t ta_dp_ath_rate_out(uint32_t internal_rate)
+{
+	uint32_t remainder;
+
+	if (!internal_rate)
+		return 0;
+
+	remainder = internal_rate % DP_ATH_RATE_EP_MULTIPLIER;
+	return remainder >= (DP_ATH_RATE_EP_MULTIPLIER / 2) ?
+		(internal_rate + DP_ATH_RATE_EP_MULTIPLIER - 1) /
+		DP_ATH_RATE_EP_MULTIPLIER :
+		internal_rate / DP_ATH_RATE_EP_MULTIPLIER;
+}
+
+extern struct atomic_notifier_head ath12k_ppdu_stats_notifier_chain;
+
+struct wlan_peer_sojourn_stats {
+	struct {
+		uint32_t avg_sojourn_msdu;
+		uint32_t sum_sojourn_msdu;
+		uint32_t num_msdus;
+	} tid_stats[ATH12K_SOJOURN_TID_MAX][ATH12K_SOJOURN_RING_MAX];
+	uint8_t primary_link_id;
+};
+
 struct agent_peer_db {
 	struct list_head node;
 	void *peer_obj_ptr;
@@ -133,6 +324,25 @@ struct agent_peer_db {
 	uint32_t tx_mcs_nss_map[WLAN_VENDOR_EHTCAP_TXRX_MCS_NSS_IDX_MAX];
 	uint32_t rx_mcs_nss_map[WLAN_VENDOR_EHTCAP_TXRX_MCS_NSS_IDX_MAX];
 	struct agent_telemetry_peer_tx_ext_stats peer_stats;
+
+	spinlock_t              ext_rate_link_lock;
+	struct work_struct      ext_rate_link_flush_work;
+	uint32_t                ext_rate_link_flush_mask;
+
+	struct wiphy           *wiphy;
+	uint64_t                peer_cookie;
+	bool                    is_primary_link;
+	bool                    ext_rate_link_enabled;
+
+	struct wlan_peer_tx_rate_stats  *tx_rate_stats;
+	struct wlan_peer_rx_rate_stats  *rx_rate_stats;
+	struct wlan_tx_link_stats        tx_link;
+	struct wlan_rx_link_stats        rx_link;
+	struct wlan_rate_avg             avg_tx[WLAN_EXT_RATE_LINK_PPDU_TYPE_MAX];
+	struct wlan_rate_avg             avg_rx[WLAN_EXT_RATE_LINK_PPDU_TYPE_MAX];
+	struct wlan_peer_sojourn_stats  *sojourn;
+	uint8_t  link_id;
+	uint8_t  primary_link_id_cached;
 };
 
 struct agent_pdev_db {
