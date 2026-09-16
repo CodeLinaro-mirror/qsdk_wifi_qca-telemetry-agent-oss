@@ -28,6 +28,11 @@ struct telemetry_energysvc_buffer *energysvc_stats_buffer;
 
 static struct workqueue_struct *ta_ext_rate_link_wq;
 
+static void
+ta_migrate_sojourn_owner(struct agent_peer_db *old_primary,
+			 struct agent_peer_db *new_primary,
+			 u8 primary_link_id);
+
 /**
  *   print_mac_addr: prints the mac address.
  *   @mac: pointer to the mac address
@@ -808,6 +813,7 @@ int telemetry_agent_deinit_relayfs(struct telemetry_agent_object *agent_obj)
 int telemetry_agent_init_relayfs(struct telemetry_agent_object *agent_obj)
 {
 	if(telemetry_agent_init_relayfs_basic(agent_obj) != STATUS_SUCCESS) {
+		telemetry_agent_deinit_relayfs(agent_obj);
 		return -EPERM;
 	}
 
@@ -826,6 +832,8 @@ static int telemetry_agent_psoc_create_handler(void *arg, struct agent_psoc_obj 
 
 	ta_print_debug("Agent> %s: psoc: %p psoc_id: %d\n",__func__,
 			psoc_obj->psoc_back_pointer, psoc_obj->psoc_id);
+	if (psoc_obj->psoc_id >= MAX_SOCS_DB)
+		return STATUS_FAIL;
 
 	spin_lock_bh(&g_agent_obj.agent_lock);
 	soc_idx = psoc_obj->psoc_id;
@@ -851,6 +859,13 @@ static int telemetry_agent_pdev_create_handler(void *arg, struct agent_pdev_obj 
 	struct agent_pdev_db *pdev_db = NULL;
 	int pdev_idx;
 
+	if (pdev_obj->psoc_id >= MAX_SOCS_DB)
+		return STATUS_FAIL;
+#ifndef WLAN_CONFIG_TELEMETRY_AGENT
+	if (pdev_obj->pdev_id >= MAX_PDEV_LINKS_DB)
+		return STATUS_FAIL;
+#endif
+
 	spin_lock_bh(&g_agent_obj.agent_lock);
 	psoc_db = &g_agent_obj.agent_db.psoc_db[pdev_obj->psoc_id];
 	if (!psoc_db->psoc_obj_ptr) {
@@ -864,6 +879,10 @@ static int telemetry_agent_pdev_create_handler(void *arg, struct agent_pdev_obj 
 #else
 	pdev_idx = pdev_obj->pdev_id;
 #endif
+	if (pdev_idx >= MAX_PDEV_LINKS_DB) {
+		spin_unlock_bh(&g_agent_obj.agent_lock);
+		return STATUS_FAIL;
+	}
 	pdev_db  = &psoc_db->pdev_db[pdev_idx];
 
 	ta_print_debug("Agent> %s: psoc: %p psoc_id: %d pdev: %p pdev_id: %d\n",__func__,
@@ -1605,6 +1624,247 @@ static void ta_send_nl_flush(struct agent_peer_db *peer_db,
 
 	ta_send_nl_flush_raw(peer_db->wiphy, peer_db->peer_mac_addr,
 			     peer_db->peer_cookie, cache_type, data, data_len);
+}
+
+/*
+ * Send the final peer snapshots from the sleepable destroy worker. The peer
+ * has already been removed from the TA lookup lists and its normal flush work
+ * has been cancelled, so these objects cannot receive further updates.
+ */
+static void
+ta_final_flush_peer(struct agent_peer_db *peer_db,
+		    struct wlan_peer_tx_rate_stats *tx_rate_stats,
+		    struct wlan_peer_rx_rate_stats *rx_rate_stats,
+		    struct wlan_peer_sojourn_stats *sojourn_stats)
+{
+	struct {
+		struct wlan_rate_avg tx[WLAN_EXT_RATE_LINK_PPDU_TYPE_MAX];
+		struct wlan_rate_avg rx[WLAN_EXT_RATE_LINK_PPDU_TYPE_MAX];
+	} average_snapshot;
+	struct wlan_peer_sojourn_agg_snap sojourn_snapshot;
+	struct wlan_peer_rx_rate_stats_wire *rx_rate_wire = NULL;
+	struct wlan_tx_link_stats_wire tx_link_wire;
+	struct wlan_rx_link_stats_wire rx_link_wire;
+	int average_idx;
+
+	ta_print_debug("final flush peer_id=%u MAC=%02x:%02x:%02x:%02x:%02x:%02x\n",
+		       peer_db->peer_id, peer_db->peer_mac_addr[0],
+		       peer_db->peer_mac_addr[1], peer_db->peer_mac_addr[2],
+		       peer_db->peer_mac_addr[3], peer_db->peer_mac_addr[4],
+		       peer_db->peer_mac_addr[5]);
+
+	if (ta_tx_rate_has_data(tx_rate_stats)) {
+		ta_send_nl_flush_raw(peer_db->wiphy, peer_db->peer_mac_addr,
+				     peer_db->peer_cookie,
+				     EXT_RATE_LINK_TYPE_TX_RATE,
+				     tx_rate_stats, sizeof(*tx_rate_stats));
+	}
+
+	/* Sojourn is MLD-level and follows the primary peer's TX-rate flush. */
+	if (sojourn_stats) {
+		ta_compute_sojourn_agg(sojourn_stats, &sojourn_snapshot);
+		if (ta_sojourn_agg_has_data(&sojourn_snapshot)) {
+			ta_send_nl_flush_raw(peer_db->wiphy,
+					     peer_db->peer_mac_addr,
+					     peer_db->peer_cookie,
+					     EXT_RATE_LINK_TYPE_SOJOURN,
+					     &sojourn_snapshot,
+					     sizeof(sojourn_snapshot));
+		}
+	}
+
+	if (ta_rx_rate_has_data(rx_rate_stats)) {
+		rx_rate_wire = kmalloc(sizeof(*rx_rate_wire), GFP_KERNEL);
+		if (rx_rate_wire) {
+			ta_build_rx_rate_wire(rx_rate_stats, rx_rate_wire);
+			ta_send_nl_flush_raw(peer_db->wiphy,
+					     peer_db->peer_mac_addr,
+					     peer_db->peer_cookie,
+					     EXT_RATE_LINK_TYPE_RX_RATE,
+					     rx_rate_wire,
+					     sizeof(*rx_rate_wire));
+			kfree(rx_rate_wire);
+		}
+	}
+
+	if (peer_db->tx_link.num_ppdus) {
+		ta_compute_tx_link_derived(&peer_db->tx_link);
+		ta_build_tx_link_wire(&peer_db->tx_link, &tx_link_wire);
+		ta_send_nl_flush_raw(peer_db->wiphy, peer_db->peer_mac_addr,
+				     peer_db->peer_cookie,
+				     EXT_RATE_LINK_TYPE_TX_LINK,
+				     &tx_link_wire, sizeof(tx_link_wire));
+	}
+	if (peer_db->rx_link.num_ppdus) {
+		ta_compute_rx_link_derived(&peer_db->rx_link);
+		ta_build_rx_link_wire(&peer_db->rx_link, &rx_link_wire);
+		ta_send_nl_flush_raw(peer_db->wiphy, peer_db->peer_mac_addr,
+				     peer_db->peer_cookie,
+				     EXT_RATE_LINK_TYPE_RX_LINK,
+				     &rx_link_wire, sizeof(rx_link_wire));
+	}
+
+	if (ta_avg_rate_has_data(peer_db->avg_tx, peer_db->avg_rx)) {
+		for (average_idx = 0;
+		     average_idx < WLAN_EXT_RATE_LINK_PPDU_TYPE_MAX;
+		     average_idx++) {
+			ta_compute_rate_avg_derived(
+				&peer_db->avg_tx[average_idx]);
+			ta_compute_rate_avg_derived(
+				&peer_db->avg_rx[average_idx]);
+		}
+		memcpy(average_snapshot.tx, peer_db->avg_tx,
+		       sizeof(peer_db->avg_tx));
+		memcpy(average_snapshot.rx, peer_db->avg_rx,
+		       sizeof(peer_db->avg_rx));
+		ta_send_nl_flush_raw(peer_db->wiphy, peer_db->peer_mac_addr,
+				     peer_db->peer_cookie,
+				     EXT_RATE_LINK_TYPE_AVG_RATE,
+				     &average_snapshot,
+				     sizeof(average_snapshot));
+	}
+}
+
+/* A primary link can disappear while other links of the same MLD remain.
+ * Move the MLD-level accumulator before freeing the old link. If no matching
+ * live primary exists, the caller retains the accumulator for final flush.
+ */
+static bool
+ta_migrate_sojourn_on_peer_delete_locked(struct agent_peer_db *peer_db)
+{
+	struct agent_peer_db *new_primary = NULL;
+	struct agent_peer_db *fallback_primary = NULL;
+	struct agent_peer_db *sole_survivor = NULL;
+	struct agent_peer_db *candidate_peer;
+	struct agent_soc_db *psoc_db;
+	struct agent_pdev_db *pdev_db;
+	struct list_head *node;
+	u32 survivor_count = 0;
+	u8 soc_idx;
+	u8 pdev_idx;
+
+	if (!peer_db->sojourn)
+		return false;
+
+	lockdep_assert_held(&g_agent_obj.agent_lock);
+	for (soc_idx = 0; soc_idx < MAX_SOCS_DB && !new_primary;
+	     soc_idx++) {
+		psoc_db = &g_agent_obj.agent_db.psoc_db[soc_idx];
+		if (!psoc_db->psoc_obj_ptr)
+			continue;
+
+		for (pdev_idx = 0;
+		     pdev_idx < MAX_PDEV_LINKS_DB && !new_primary;
+		     pdev_idx++) {
+			pdev_db = &psoc_db->pdev_db[pdev_idx];
+			if (!pdev_db->pdev_obj_ptr)
+				continue;
+
+			spin_lock_bh(&pdev_db->peer_db_lock);
+			list_for_each(node, &pdev_db->peer_db_list) {
+				candidate_peer =
+					list_entry(node, struct agent_peer_db, node);
+
+				if (!candidate_peer->ext_rate_link_enabled ||
+				    !candidate_peer->tx_rate_stats ||
+				    !ether_addr_equal(candidate_peer->peer_mld_mac_addr,
+						      peer_db->peer_mld_mac_addr))
+					continue;
+				survivor_count++;
+				sole_survivor = candidate_peer;
+
+				/*
+				 * Prefer the driver's current primary_link_id. During
+				 * link teardown that field can still contain the deleting
+				 * link, so retain a peer marked primary as a safe fallback.
+				 */
+				if (candidate_peer->link_id ==
+				    peer_db->primary_link_id_cached) {
+					new_primary = candidate_peer;
+					break;
+				}
+				if (!fallback_primary && candidate_peer->is_primary_link)
+					fallback_primary = candidate_peer;
+			}
+			spin_unlock_bh(&pdev_db->peer_db_lock);
+		}
+	}
+	if (!new_primary)
+		new_primary = fallback_primary;
+	if (!new_primary && survivor_count == 1)
+		new_primary = sole_survivor;
+
+	if (new_primary) {
+		ta_migrate_sojourn_owner(peer_db, new_primary,
+					 new_primary->link_id);
+	}
+
+	return new_primary && !peer_db->sojourn;
+}
+
+static bool
+ta_migrate_sojourn_on_peer_delete(struct agent_peer_db *peer_db)
+{
+	bool migrated;
+
+	spin_lock_bh(&g_agent_obj.agent_lock);
+	migrated = ta_migrate_sojourn_on_peer_delete_locked(peer_db);
+	spin_unlock_bh(&g_agent_obj.agent_lock);
+
+	return migrated;
+}
+
+/*
+ * Deferred peer-destroy teardown — process context.
+ *
+ * telemetry_agent_peer_destroy_handler() runs under driver/TA spinlocks
+ * with BH disabled, so it can only do the synchronous part of teardown
+ * (list removal, breach-mask clear, num_peers--) and schedule this work
+ * item. Everything that must wait on or run after cancel_work_sync() —
+ * the cancel itself, snapshotting the caches for the final NL flush, and
+ * freeing the caches and this agent_peer_db — happens here, in that order,
+ * so nothing is ever read/freed while a flush_work_fn instance could still
+ * be concurrently touching it.
+ */
+static void ta_ext_rate_link_destroy_work_fn(struct work_struct *work)
+{
+	struct agent_peer_db *peer_db =
+		container_of(work, struct agent_peer_db, ext_rate_link_destroy_work);
+	struct wlan_peer_tx_rate_stats *destroy_tx = NULL;
+	struct wlan_peer_rx_rate_stats *destroy_rx = NULL;
+	struct wlan_peer_sojourn_stats *destroy_soj = NULL;
+
+	/*
+	 * Wait for any in-flight periodic flush to fully finish before we
+	 * touch (and free) the caches it may still be dereferencing. This
+	 * peer is already off pdev_db->peer_db_list, so no *new* flush can
+	 * be scheduled for it once this returns.
+	 */
+	cancel_work_sync(&peer_db->ext_rate_link_flush_work);
+
+	/*
+	 * Preserve MLD-level sojourn continuity when only the old primary link
+	 * is being removed. A complete MLD teardown has no surviving target and
+	 * continues to the final-flush snapshot below.
+	 */
+	ta_migrate_sojourn_on_peer_delete(peer_db);
+
+	spin_lock_bh(&peer_db->ext_rate_link_lock);
+	destroy_tx  = peer_db->tx_rate_stats;
+	destroy_rx  = peer_db->rx_rate_stats;
+	destroy_soj = peer_db->sojourn;
+	peer_db->tx_rate_stats = NULL;
+	peer_db->rx_rate_stats = NULL;
+	peer_db->sojourn       = NULL;
+	spin_unlock_bh(&peer_db->ext_rate_link_lock);
+
+	if (peer_db->wiphy)
+		ta_final_flush_peer(peer_db, destroy_tx, destroy_rx, destroy_soj);
+
+	kfree(destroy_tx);
+	kfree(destroy_rx);
+	kfree(destroy_soj);
+	kfree(peer_db);
 }
 
 /* Flush work handler — process context, GFP_KERNEL safe */
@@ -2386,6 +2646,285 @@ static struct notifier_block ta_rx_stats_nb = {
 	.notifier_call = ta_ext_rate_link_rx_stats_cb,
 };
 
+static void
+ta_merge_sojourn_stats(struct wlan_peer_sojourn_stats *destination,
+			const struct wlan_peer_sojourn_stats *source)
+{
+	int tid;
+	int ring;
+
+	for (tid = 0; tid < ATH12K_SOJOURN_TID_MAX; tid++) {
+		for (ring = 0; ring < ATH12K_SOJOURN_RING_MAX; ring++) {
+			if (!source->tid_stats[tid][ring].num_msdus)
+				continue;
+
+			destination->tid_stats[tid][ring].sum_sojourn_msdu +=
+				source->tid_stats[tid][ring].sum_sojourn_msdu;
+			destination->tid_stats[tid][ring].num_msdus +=
+				source->tid_stats[tid][ring].num_msdus;
+			/*
+			 * source is the accumulator owner being migrated. Preserve its
+			 * driver-provided EWMA; never average EWMA values in the TA.
+			 */
+			destination->tid_stats[tid][ring].avg_sojourn_msdu =
+				source->tid_stats[tid][ring].avg_sojourn_msdu;
+		}
+	}
+}
+
+/*
+ * Move the single MLD sojourn accumulator to the current primary peer.
+ * g_agent_obj.agent_lock must be held so neither peer can be removed while
+ * the ownership transfer is in progress.
+ */
+static void
+ta_migrate_sojourn_owner(struct agent_peer_db *old_primary,
+			 struct agent_peer_db *new_primary,
+			 u8 primary_link_id)
+{
+	struct agent_peer_db *first_lock_peer;
+	struct agent_peer_db *second_lock_peer;
+	struct wlan_peer_sojourn_stats *duplicate_stats = NULL;
+	struct wlan_peer_sojourn_stats *new_stats = NULL;
+
+	if (!new_primary)
+		return;
+
+	if (!old_primary || (!old_primary->sojourn && !new_primary->sojourn))
+		new_stats = kzalloc(sizeof(*new_stats), GFP_ATOMIC);
+
+	if (!old_primary || old_primary == new_primary) {
+		spin_lock_bh(&new_primary->ext_rate_link_lock);
+		if (!new_primary->sojourn && new_stats) {
+			new_primary->sojourn = new_stats;
+			new_stats = NULL;
+		}
+		new_primary->is_primary_link = true;
+		new_primary->primary_link_id_cached = primary_link_id;
+		if (new_primary->sojourn)
+			new_primary->sojourn->primary_link_id = primary_link_id;
+		spin_unlock_bh(&new_primary->ext_rate_link_lock);
+		kfree(new_stats);
+		return;
+	}
+
+	if ((unsigned long)old_primary < (unsigned long)new_primary) {
+		first_lock_peer = old_primary;
+		second_lock_peer = new_primary;
+	} else {
+		first_lock_peer = new_primary;
+		second_lock_peer = old_primary;
+	}
+
+	spin_lock_bh(&first_lock_peer->ext_rate_link_lock);
+	spin_lock_nested(&second_lock_peer->ext_rate_link_lock,
+			 SINGLE_DEPTH_NESTING);
+
+	if (old_primary->sojourn) {
+		if (!new_primary->sojourn) {
+			new_primary->sojourn = old_primary->sojourn;
+		} else if (new_primary->sojourn != old_primary->sojourn) {
+			ta_merge_sojourn_stats(new_primary->sojourn,
+					       old_primary->sojourn);
+			duplicate_stats = old_primary->sojourn;
+		}
+		old_primary->sojourn = NULL;
+	} else if (!new_primary->sojourn && new_stats) {
+		new_primary->sojourn = new_stats;
+		new_stats = NULL;
+	}
+
+	old_primary->is_primary_link = false;
+	old_primary->primary_link_id_cached = primary_link_id;
+	new_primary->is_primary_link = true;
+	new_primary->primary_link_id_cached = primary_link_id;
+	if (new_primary->sojourn)
+		new_primary->sojourn->primary_link_id = primary_link_id;
+
+	spin_unlock(&second_lock_peer->ext_rate_link_lock);
+	spin_unlock_bh(&first_lock_peer->ext_rate_link_lock);
+
+	kfree(duplicate_stats);
+	kfree(new_stats);
+}
+
+/* Sojourn event callback — accumulates per-MSDU TX latency per TID/ring */
+static int ta_sojourn_stats_cb(struct notifier_block *nb,
+				unsigned long event, void *data)
+{
+	struct ath12k_ppdu_stats_event *stats_event = data;
+	const struct ath12k_ppdu_sojourn_stats_info *sojourn_stats;
+	struct agent_peer_db *source_peer = NULL;
+	struct agent_peer_db *old_primary = NULL;
+	struct agent_peer_db *new_primary = NULL;
+	struct agent_peer_db *candidate_peer;
+	struct agent_soc_db *psoc_db;
+	struct agent_soc_db *mld_psoc_db;
+	struct agent_pdev_db *pdev_db;
+	struct list_head *node;
+	uint8_t soc_idx;
+	uint8_t pdev_idx;
+	uint8_t source_soc_id;
+	uint8_t source_pdev_id;
+
+	if (event != ATH12K_EVENT_SOJOURN_STATS_VAL)
+		return NOTIFY_DONE;
+
+	if (!stats_event || !stats_event->skb ||
+	    stats_event->skb->len < sizeof(*sojourn_stats))
+		return NOTIFY_DONE;
+
+	sojourn_stats = (const struct ath12k_ppdu_sojourn_stats_info *)
+		stats_event->skb->data;
+
+	/* The TA accumulator is per TID, but validate the driver's ring field
+	 * because the event ABI still identifies the source REO ring. The REO
+	 * destination ring can be 0..5; gating on ring >= 4 would silently drop
+	 * valid sojourn samples.
+	 */
+	if (sojourn_stats->tid >= ATH12K_SOJOURN_TID_MAX ||
+	    sojourn_stats->ring >= ATH12K_SOJOURN_RING_MAX)
+		return NOTIFY_DONE;
+
+	source_soc_id = sojourn_stats->device_id;
+	source_pdev_id = sojourn_stats->pdev_id;
+	if (source_soc_id >= MAX_SOCS_DB ||
+	    source_pdev_id >= MAX_PDEV_LINKS_DB)
+		return NOTIFY_DONE;
+
+	/*
+	 * agent_lock keeps peer objects alive across the source lookup, MLD
+	 * primary lookup, ownership migration, and current-sample update.
+	 */
+	spin_lock_bh(&g_agent_obj.agent_lock);
+	psoc_db = &g_agent_obj.agent_db.psoc_db[source_soc_id];
+	if (!psoc_db->psoc_obj_ptr)
+		goto unlock_agent;
+
+	/* Resolve the source using the SoC-, pdev- and peer-qualified key. */
+	pdev_db = &psoc_db->pdev_db[source_pdev_id];
+	if (!pdev_db->pdev_obj_ptr)
+		goto unlock_agent;
+
+	spin_lock_bh(&pdev_db->peer_db_lock);
+	list_for_each(node, &pdev_db->peer_db_list) {
+		candidate_peer = list_entry(node, struct agent_peer_db, node);
+
+		if (candidate_peer->peer_id == sojourn_stats->peer_id &&
+		    candidate_peer->peer_cookie == sojourn_stats->peer_cookie &&
+		    sojourn_stats->peer_cookie) {
+			source_peer = candidate_peer;
+			break;
+		}
+	}
+	spin_unlock_bh(&pdev_db->peer_db_lock);
+
+	if (!source_peer)
+		goto unlock_agent;
+
+	/* Fast path: ownership is already correct. */
+	if (source_peer->is_primary_link &&
+	    source_peer->link_id == sojourn_stats->primary_link_id &&
+	    source_peer->sojourn)
+		goto update_sojourn;
+
+	/*
+	 * Find both the current accumulator owner and the new primary using
+	 * the MLD MAC. peer_id alone is not globally unique across SoCs.
+	 */
+	for (soc_idx = 0; soc_idx < MAX_SOCS_DB; soc_idx++) {
+		mld_psoc_db = &g_agent_obj.agent_db.psoc_db[soc_idx];
+		if (!mld_psoc_db->psoc_obj_ptr)
+			continue;
+		for (pdev_idx = 0; pdev_idx < MAX_PDEV_LINKS_DB; pdev_idx++) {
+			pdev_db = &mld_psoc_db->pdev_db[pdev_idx];
+			if (!pdev_db->pdev_obj_ptr)
+				continue;
+			spin_lock_bh(&pdev_db->peer_db_lock);
+			list_for_each(node, &pdev_db->peer_db_list) {
+				candidate_peer =
+					list_entry(node, struct agent_peer_db, node);
+
+				if (!ether_addr_equal(
+					    candidate_peer->peer_mld_mac_addr,
+					    source_peer->peer_mld_mac_addr))
+					continue;
+				if (candidate_peer->sojourn)
+					old_primary = candidate_peer;
+				if (candidate_peer->link_id ==
+				    sojourn_stats->primary_link_id)
+					new_primary = candidate_peer;
+			}
+			spin_unlock_bh(&pdev_db->peer_db_lock);
+		}
+	}
+
+	if (!new_primary)
+		goto unlock_agent;
+
+	ta_migrate_sojourn_owner(old_primary, new_primary,
+				 sojourn_stats->primary_link_id);
+	source_peer = new_primary;
+
+update_sojourn:
+	spin_lock_bh(&source_peer->ext_rate_link_lock);
+
+	/* Accumulate into sojourn stats */
+	if (source_peer->is_primary_link && source_peer->sojourn) {
+		source_peer->sojourn->tid_stats[sojourn_stats->tid]
+			[sojourn_stats->ring].sum_sojourn_msdu +=
+			sojourn_stats->delta_us;
+		source_peer->sojourn->tid_stats[sojourn_stats->tid]
+			[sojourn_stats->ring].num_msdus++;
+		source_peer->sojourn->tid_stats[sojourn_stats->tid]
+			[sojourn_stats->ring].avg_sojourn_msdu =
+			sojourn_stats->ewma_us;
+		source_peer->sojourn->primary_link_id =
+			sojourn_stats->primary_link_id;
+		source_peer->primary_link_id_cached =
+			sojourn_stats->primary_link_id;
+	}
+
+	spin_unlock_bh(&source_peer->ext_rate_link_lock);
+	spin_unlock_bh(&g_agent_obj.agent_lock);
+
+	return NOTIFY_OK;
+
+unlock_agent:
+	spin_unlock_bh(&g_agent_obj.agent_lock);
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block ta_sojourn_stats_nb = {
+	.notifier_call = ta_sojourn_stats_cb,
+};
+
+static int
+ath12k_register_ppdu_stats_notifier(struct notifier_block *nb,
+					unsigned long event_mask)
+{
+	if (!nb)
+		return -EINVAL;
+
+	ta_print_debug("PPDU stats notifier register, mask=0x%lx\n", event_mask);
+
+	return atomic_notifier_chain_register(&ath12k_ppdu_stats_notifier_chain,
+					      nb);
+}
+
+static int
+ath12k_unregister_ppdu_stats_notifier(struct notifier_block *nb,
+					  unsigned long event_mask)
+{
+	if (!nb)
+		return -EINVAL;
+
+	ta_print_debug("PPDU stats notifier unregister, mask=0x%lx\n", event_mask);
+
+	return atomic_notifier_chain_unregister(&ath12k_ppdu_stats_notifier_chain,
+						 nb);
+}
+
 static int  telemetry_agent_peer_create_handler(void *arg, struct agent_peer_obj *peer_obj)
 
 {
@@ -2393,6 +2932,11 @@ static int  telemetry_agent_peer_create_handler(void *arg, struct agent_peer_obj
 	struct agent_soc_db *psoc_db = NULL;
 	struct agent_pdev_db *pdev_db = NULL;
 	struct agent_peer_db *peer_db = NULL;
+	int cache_idx;
+
+	if (peer_obj->psoc_id >= MAX_SOCS_DB ||
+	    peer_obj->pdev_id >= MAX_PDEV_LINKS_DB)
+		return STATUS_FAIL;
 
 	spin_lock_bh(&g_agent_obj.agent_lock);
 	psoc_db = &g_agent_obj.agent_db.psoc_db[peer_obj->psoc_id];
@@ -2425,6 +2969,65 @@ static int  telemetry_agent_peer_create_handler(void *arg, struct agent_peer_obj
 	peer_db->peer_id = peer_obj->peer_id;
 	peer_db->hw_link_id = peer_obj->hw_link_id;
 	memcpy(&peer_db->peer_mac_addr[0], &peer_obj->peer_mac_addr[0], 6);
+	memcpy(&peer_db->peer_mld_mac_addr[0],
+	       &peer_obj->peer_mld_mac_addr[0], 6);
+
+	/* Initialize per-peer rate and sojourn stats fields */
+	spin_lock_init(&peer_db->ext_rate_link_lock);
+	INIT_WORK(&peer_db->ext_rate_link_flush_work,
+		  ta_ext_rate_link_flush_work_fn);
+	INIT_WORK(&peer_db->ext_rate_link_destroy_work,
+		  ta_ext_rate_link_destroy_work_fn);
+	peer_db->ext_rate_link_flush_mask = 0;
+	peer_db->wiphy            = peer_obj->wiphy;
+	/*
+	 * The driver/cfg80211 owns wiphy. TA keeps it opaque and only passes it
+	 * back to cfg80211 while producing telemetry vendor events.
+	 */
+	peer_db->peer_cookie      = peer_obj->peer_cookie;
+	peer_db->is_primary_link       = peer_obj->is_primary_link;
+	peer_db->ext_rate_link_enabled = peer_obj->ext_rate_link_enabled;
+	peer_db->link_id               = peer_obj->ieee_link_id;
+	peer_db->primary_link_id_cached = peer_obj->primary_link_id;
+
+	/* Allocate rate caches — only when dp_stats_mask knob is enabled */
+	if (peer_db->ext_rate_link_enabled) {
+		peer_db->tx_rate_stats = kzalloc(
+			sizeof(struct wlan_peer_tx_rate_stats), GFP_ATOMIC);
+		peer_db->rx_rate_stats = kzalloc(
+			 sizeof(struct wlan_peer_rx_rate_stats), GFP_ATOMIC);
+
+		if (peer_db->tx_rate_stats) {
+			for (cache_idx = 0;
+			     cache_idx < WLAN_EXT_RATE_LINK_CACHE_SIZE;
+			     cache_idx++)
+				peer_db->tx_rate_stats->slots[cache_idx].ratecode =
+					WLAN_EXT_RATE_LINK_INVALID_CACHE_IDX;
+		}
+		if (peer_db->rx_rate_stats) {
+			for (cache_idx = 0;
+			     cache_idx < WLAN_EXT_RATE_LINK_CACHE_SIZE;
+			     cache_idx++)
+				peer_db->rx_rate_stats->slots[cache_idx].ratecode =
+					WLAN_EXT_RATE_LINK_INVALID_CACHE_IDX;
+		}
+
+		/* Sojourn accumulator: only for primary link peer */
+		if (peer_obj->is_primary_link) {
+			peer_db->sojourn = kzalloc(
+				sizeof(struct wlan_peer_sojourn_stats), GFP_ATOMIC);
+			if (peer_db->sojourn)
+				peer_db->sojourn->primary_link_id =
+					peer_obj->ieee_link_id;
+		}
+	}
+	/*
+	 * link_metrics (tx_link/rx_link) and avg stats (avg_tx/avg_rx) are
+	 * embedded in agent_peer_db — already zeroed by the parent kzalloc.
+	 * They accumulate only when ext_rate_link_enabled; callbacks check
+	 * tx_rate_stats/rx_rate_stats != NULL before updating.
+	 */
+
 	spin_lock_bh(&pdev_db->peer_db_lock);
 	list_add_tail(&peer_db->node, &pdev_db->peer_db_list);
 
@@ -2454,6 +3057,15 @@ static int telemetry_agent_psoc_destroy_handler(void *arg, struct agent_psoc_obj
 
 	ta_print_debug("Agent> %s: psoc: %p psoc_id: %d\n",__func__,
 			psoc_obj->psoc_back_pointer, psoc_obj->psoc_id);
+	if (psoc_obj->psoc_id >= MAX_SOCS_DB)
+		return STATUS_FAIL;
+
+	/*
+	 * Peer-destroy work carries a wiphy pointer for its final event. Drain
+	 * it before the SoC/radio lifetime can end.
+	 */
+	if (ta_ext_rate_link_wq)
+		flush_workqueue(ta_ext_rate_link_wq);
 
 	spin_lock_bh(&g_agent_obj.agent_lock);
 	psoc_db = &g_agent_obj.agent_db.psoc_db[psoc_obj->psoc_id];
@@ -2471,12 +3083,19 @@ static int telemetry_agent_pdev_destroy_handler(void *arg, struct agent_pdev_obj
 	int status = STATUS_SUCCESS;
 	struct agent_soc_db *psoc_db = NULL;
 	struct agent_pdev_db *pdev_db = NULL;
-	int i, bit_type, bit_idx;
+	int bit_type, bit_idx;
 	uint16_t peer_id;
 
 	ta_print_debug("Agent> %s: psoc: %p psoc_id: %d pdev: %p pdev_id: %d \n",__func__,
 			pdev_obj->psoc_back_pointer, pdev_obj->psoc_id,
 			pdev_obj->pdev_back_pointer, pdev_obj->pdev_id);
+	if (pdev_obj->psoc_id >= MAX_SOCS_DB ||
+	    pdev_obj->pdev_id >= MAX_PDEV_LINKS_DB)
+		return STATUS_FAIL;
+
+	/* Complete deferred final events while this pdev's wiphy is valid. */
+	if (ta_ext_rate_link_wq)
+		flush_workqueue(ta_ext_rate_link_wq);
 
 	spin_lock_bh(&g_agent_obj.agent_lock);
 	psoc_db = &g_agent_obj.agent_db.psoc_db[pdev_obj->psoc_id];
@@ -2507,7 +3126,12 @@ static int  telemetry_agent_peer_destroy_handler(void *arg, struct agent_peer_ob
 	struct list_head *node_remove = NULL;
 	struct agent_peer_db *peer_db = NULL;
 	struct agent_peer_db *peer_db_remove = NULL;
+	bool destroy_peer_removed = false;
 	int i, bit_idx;
+
+	if (peer_obj->psoc_id >= MAX_SOCS_DB ||
+	    peer_obj->pdev_id >= MAX_PDEV_LINKS_DB)
+		return STATUS_FAIL;
 
 	spin_lock_bh(&g_agent_obj.agent_lock);
 	psoc_db = &g_agent_obj.agent_db.psoc_db[peer_obj->psoc_id];
@@ -2543,6 +3167,10 @@ static int  telemetry_agent_peer_destroy_handler(void *arg, struct agent_peer_ob
 		}
 
 	if (node_remove && peer_db_remove) {
+		destroy_peer_removed = true;
+		peer_db_remove->primary_link_id_cached =
+			peer_obj->primary_link_id;
+		peer_db_remove->is_primary_link = peer_obj->is_primary_link;
 		if (peer_db_remove->peer_id < ATH12K_MAX_PEER_ID) {
 			for (i = 0; i < BREACH_TYPE_MAX; i++) {
 				bit_idx = BREACH_BIT_INDEX(peer_db_remove->peer_id, i);
@@ -2553,14 +3181,47 @@ static int  telemetry_agent_peer_destroy_handler(void *arg, struct agent_peer_ob
 				       __func__, peer_db_remove->peer_id);
 		}
 		list_del(node_remove);
-		kfree(peer_db_remove);
+		/*
+		 * cancel_work_sync(), final event delivery, and freeing may sleep,
+		 * so those teardown steps are deferred to process context.  The
+		 * pointer-only sojourn ownership transfer is safe below while the
+		 * database spinlocks still serialize peer lifetime.
+		 */
+
 		pdev_db->num_peers--;
 	} else {
 		ta_print_error("%s: Node not found\n", __func__);
 	}
 
 	spin_unlock_bh(&pdev_db->peer_db_lock);
+	/*
+	 * Move MLD sojourn ownership before releasing agent_lock so a flush on
+	 * the surviving primary cannot observe the pre-migration ownership.  The
+	 * deferred worker repeats the lookup as a second chance if the target was
+	 * not present yet.
+	 */
+	if (destroy_peer_removed && peer_db_remove->ext_rate_link_enabled)
+		ta_migrate_sojourn_on_peer_delete_locked(peer_db_remove);
 	spin_unlock_bh(&g_agent_obj.agent_lock);
+
+	if (destroy_peer_removed && peer_db_remove) {
+		if (peer_db_remove->ext_rate_link_enabled) {
+			if (!ta_ext_rate_link_wq) {
+				pr_err("TA_FINAL_FLUSH: workqueue unavailable peer_id=%u\n",
+				       peer_db_remove->peer_id);
+				kfree(peer_db_remove->tx_rate_stats);
+				kfree(peer_db_remove->rx_rate_stats);
+				kfree(peer_db_remove->sojourn);
+				kfree(peer_db_remove);
+			} else if (!queue_work(ta_ext_rate_link_wq,
+					       &peer_db_remove->ext_rate_link_destroy_work)) {
+				ta_print_debug("final flush destroy work already queued peer_id=%u\n",
+					       peer_db_remove->peer_id);
+			}
+		} else {
+			kfree(peer_db_remove);
+		}
+	}
 	return status;
 }
 
@@ -3226,6 +3887,8 @@ struct telemetry_agent_ops agent_ops = {
 	agent_update_rssi_rate_breach: telemetry_update_rssi_rate_breach,
 	agent_set_hysteresis: telemetry_set_hysteresis,
 	agent_get_hysteresis: telemetry_get_hysteresis,
+	agent_ext_rate_link_stats_flush_radio:
+		telemetry_ext_rate_link_stats_flush_radio,
 };
 
 static int telemetry_agent_init_module_basic(void)
@@ -3286,6 +3949,8 @@ static inline int telemetry_agent_init_module_enhanched(void)
 	if (!energysvc_stats_buffer)
 	{
 		ta_print_error("energy service stats buffer alloc failed");
+		kfree(emesh_stats_buffer);
+		emesh_stats_buffer = NULL;
 		return -EPERM;
 	}
 
@@ -3306,25 +3971,87 @@ static inline void telemetry_agent_free_enhanched_mem(void)
 
 static int telemetry_agent_init_module(void)
 {
+	int ret;
+
 	spin_lock_init(&g_agent_obj.agent_lock);
 
 	if (telemetry_agent_init_module_basic())
 		return -EPERM;
 
-	register_telemetry_agent_ops(&agent_ops);
+	/*
+	 * Must exist before any peer create/destroy can queue ext-rate-link
+	 * deferred work, and must be drained in telemetry_agent_exit_module()
+	 * before the module goes away.
+	 */
+	ta_ext_rate_link_wq = alloc_workqueue("ta_ext_rate_link", WQ_UNBOUND, 0);
+	if (!ta_ext_rate_link_wq) {
+		pr_err("TA_REGISTER: ta_ext_rate_link_wq alloc failed\n");
+		return -ENOMEM;
+	}
+
+	ret = register_telemetry_agent_ops(&agent_ops);
+	if (ret)
+		goto err_destroy_ext_wq;
+
+	/* Subscribe to TX/RX PPDU and sojourn notifier chains. */
+	ret = ath12k_register_ppdu_stats_notifier(&ta_tx_stats_nb,
+						  BIT(ATH12K_EVENT_TX_PPDU_STATS_VAL));
+	if (ret)
+		goto err_unregister_ops;
+
+	ret = ath12k_register_ppdu_stats_notifier(&ta_rx_stats_nb,
+						  BIT(ATH12K_EVENT_RX_PPDU_STATS_VAL));
+	if (ret)
+		goto err_unregister_tx;
+
+	ret = ath12k_register_ppdu_stats_notifier(&ta_sojourn_stats_nb,
+						  BIT(ATH12K_EVENT_SOJOURN_STATS_VAL));
+	if (ret)
+		goto err_unregister_rx;
 
 	if(telemetry_agent_init_relayfs(&g_agent_obj) != STATUS_SUCCESS) {
-		return -EPERM;
+		ret = -EPERM;
+		goto err_unregister_sojourn;
 	}
 
 	g_agent_obj.debug_mask = TA_PRINT_ERROR;
 	telemetry_sawf_init_ctx();
 
-	return telemetry_agent_init_module_enhanched();
+	ret = telemetry_agent_init_module_enhanched();
+	if (!ret)
+		return 0;
+
+	telemetry_agent_free_enhanched_mem();
+	telemetry_sawf_free_ctx();
+	telemetry_agent_deinit_relayfs(&g_agent_obj);
+err_unregister_sojourn:
+	ath12k_unregister_ppdu_stats_notifier(&ta_sojourn_stats_nb,
+					      BIT(ATH12K_EVENT_SOJOURN_STATS_VAL));
+err_unregister_rx:
+	ath12k_unregister_ppdu_stats_notifier(&ta_rx_stats_nb,
+					      BIT(ATH12K_EVENT_RX_PPDU_STATS_VAL));
+err_unregister_tx:
+	ath12k_unregister_ppdu_stats_notifier(&ta_tx_stats_nb,
+					      BIT(ATH12K_EVENT_TX_PPDU_STATS_VAL));
+err_unregister_ops:
+	telemetry_peer_stats_timer_stop();
+	telemetry_agent_remove_workqueues_basic();
+	unregister_telemetry_agent_ops(&agent_ops);
+err_destroy_ext_wq:
+	destroy_workqueue(ta_ext_rate_link_wq);
+	ta_ext_rate_link_wq = NULL;
+	return ret;
 }
 
 static void telemetry_agent_exit_module(void)
 {
+	/* Unsubscribe from notifier chains. */
+	ath12k_unregister_ppdu_stats_notifier(&ta_tx_stats_nb,
+					      BIT(ATH12K_EVENT_TX_PPDU_STATS_VAL));
+	ath12k_unregister_ppdu_stats_notifier(&ta_rx_stats_nb,
+					      BIT(ATH12K_EVENT_RX_PPDU_STATS_VAL));
+	ath12k_unregister_ppdu_stats_notifier(&ta_sojourn_stats_nb,
+					      BIT(ATH12K_EVENT_SOJOURN_STATS_VAL));
 	telemetry_peer_stats_timer_stop();
 	telemetry_agent_remove_workqueues_basic();
 	telemetry_agent_remove_workqueues_enhanched();
@@ -3332,6 +4059,19 @@ static void telemetry_agent_exit_module(void)
 	telemetry_agent_free_basic_mem();
 	telemetry_agent_free_enhanched_mem();
 	unregister_telemetry_agent_ops(&agent_ops);
+
+	/*
+	 * Drain all pending ext_rate_link_flush_work and
+	 * ext_rate_link_destroy_work before the module is unmapped. Must run
+	 * after unregister_telemetry_agent_ops(), which is what drives the final
+	 * synchronous peer-destroy sweep that queues the last wave of this
+	 * work.
+	 */
+	if (ta_ext_rate_link_wq) {
+		destroy_workqueue(ta_ext_rate_link_wq);
+		ta_ext_rate_link_wq = NULL;
+	}
+
 	memset(&g_agent_obj, 0, sizeof(struct telemetry_agent_object));
 	telemetry_sawf_free_ctx();
 	return;

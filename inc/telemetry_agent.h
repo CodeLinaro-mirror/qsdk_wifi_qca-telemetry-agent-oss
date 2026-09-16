@@ -23,6 +23,7 @@
 #include <linux/device.h>
 #include <linux/debugfs.h>
 #include <linux/average.h>
+#include <linux/notifier.h>
 #include <telemetry_agent_wifi_driver_if.h>
 #include "../inc/telemetry_agent_app_if.h"
 
@@ -392,6 +393,7 @@ struct agent_peer_db {
 	uint16_t peer_id;
 	uint8_t hw_link_id;
 	uint8_t peer_mac_addr[6];
+	uint8_t peer_mld_mac_addr[6];
 	uint32_t tx_mpdu_retried;
 	uint32_t tx_mpdu_total;
 	uint32_t rx_mpdu_retried;
@@ -405,6 +407,16 @@ struct agent_peer_db {
 	spinlock_t              ext_rate_link_lock;
 	struct work_struct      ext_rate_link_flush_work;
 	uint32_t                ext_rate_link_flush_mask;
+
+	/*
+	 * Deferred teardown: cancel_work_sync() on ext_rate_link_flush_work
+	 * may sleep, so it cannot run from the peer-destroy callback (called
+	 * under driver/TA spinlocks with BH disabled). ext_rate_link_destroy_work
+	 * runs the cancel, the final-flush snapshot, and the freeing of the
+	 * caches below and of this struct itself, in sleepable workqueue
+	 * context — see ta_ext_rate_link_destroy_work_fn().
+	 */
+	struct work_struct                ext_rate_link_destroy_work;
 
 	struct wiphy           *wiphy;
 	uint64_t                peer_cookie;
