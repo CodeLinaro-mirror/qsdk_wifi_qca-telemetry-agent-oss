@@ -223,6 +223,28 @@ struct wlan_peer_rx_rate_stats {
 	uint8_t  cur_cache_idx;
 };
 
+/* RX-rate userspace payload.  EWMA implementation state stays TA-private. */
+struct wlan_rx_rate_stats_wire_slot {
+	uint32_t ratecode;
+	uint32_t rate;
+	uint32_t num_bytes;
+	uint32_t num_msdus;
+	uint32_t num_mpdus;
+	uint32_t num_ppdus;
+	uint32_t num_retries;
+	uint32_t num_sgi;
+	int32_t  avg_rssi;
+	int32_t  avg_snr;
+	int8_t   snr_chain[WLAN_EXT_RATE_LINK_SNR_ANT_MAX]
+			  [WLAN_EXT_RATE_LINK_SNR_BW_SUBBAND_MAX];
+};
+
+struct wlan_peer_rx_rate_stats_wire {
+	struct wlan_rx_rate_stats_wire_slot slots[WLAN_EXT_RATE_LINK_CACHE_SIZE];
+	uint32_t cur_rate;
+	uint8_t  cur_cache_idx;
+};
+
 struct wlan_bw_stats {
 	uint32_t usage_total;
 	uint32_t usage_counter[WLAN_EXT_RATE_LINK_BW_BUCKET_MAX];
@@ -282,6 +304,47 @@ struct wlan_rx_link_stats {
 	struct ewma_su_snr su_snr_ewma;
 };
 
+struct wlan_tx_link_stats_wire {
+	uint64_t bytes;
+	uint32_t num_ppdus;
+	uint32_t phy_rate_lpf_avg_su;
+	uint32_t phy_rate_actual_su;
+	uint32_t phy_rate_lpf_avg_mu;
+	uint32_t phy_rate_actual_mu;
+	uint32_t ofdma_usage;
+	uint32_t mu_mimo_usage;
+	struct wlan_bw_stats bw;
+	struct wlan_punc_bw_stats punc_bw;
+	uint32_t mpdu_failed;
+	uint32_t mpdu_success;
+	uint8_t  pkt_error_rate;
+	int32_t  ack_rssi_avg;
+	int32_t  ack_snr_avg;
+};
+
+struct wlan_rx_link_stats_wire {
+	uint64_t bytes;
+	uint32_t num_ppdus;
+	uint32_t phy_rate_lpf_avg_su;
+	uint32_t phy_rate_actual_su;
+	uint32_t phy_rate_lpf_avg_mu;
+	uint32_t phy_rate_actual_mu;
+	uint32_t ofdma_usage;
+	uint32_t mu_mimo_usage;
+	struct wlan_bw_stats bw;
+	struct wlan_punc_bw_stats punc_bw;
+	uint32_t mpdu_retries;
+	uint32_t num_mpdus;
+	uint32_t mpdu_fcs_err;
+	uint8_t  pkt_error_rate;
+	int32_t  su_rssi_avg;
+	int32_t  su_snr_avg;
+};
+
+/*
+ * Match the driver's dp_ath_rate_out(): remove the 128x internal scale and
+ * round to the nearest exported rate unit.
+ */
 static inline uint32_t ta_dp_ath_rate_out(uint32_t internal_rate)
 {
 	uint32_t remainder;
@@ -305,6 +368,20 @@ struct wlan_peer_sojourn_stats {
 		uint32_t num_msdus;
 	} tid_stats[ATH12K_SOJOURN_TID_MAX][ATH12K_SOJOURN_RING_MAX];
 	uint8_t primary_link_id;
+};
+
+/*
+ * Per-TID sojourn snapshot sent over NL. Ring counters are combined and the
+ * per-ring driver EWMAs are aggregated for the exported average.
+ */
+struct wlan_soj_tid_agg {
+	uint32_t avg_sojourn_msdu;
+	uint32_t sum_sojourn_msdu;
+	uint32_t num_msdus;
+};
+
+struct wlan_peer_sojourn_agg_snap {
+	struct wlan_soj_tid_agg tid_agg[ATH12K_SOJOURN_TID_MAX];
 };
 
 struct agent_peer_db {

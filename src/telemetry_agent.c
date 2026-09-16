@@ -1188,7 +1188,713 @@ static inline uint32_t ta_lpf_update(uint32_t previous_rate,
 	return (uint32_t)filtered;
 }
 
+/* All derived/display fields are computed HERE, in the TA, at flush time —
+ * never in wifitelemetry. wifitelemetry only formats and prints.
+ */
 
+/* Punctured-BW mode -> MHz lookup, shared by TX and RX derived-stats calc. */
+static const uint16_t punc_mhz[WLAN_EXT_RATE_LINK_PUNC_BW_MAX] = {
+	0, 20, 40, 80, 120
+};
+
+static const uint16_t bw_mhz[WLAN_EXT_RATE_LINK_BW_BUCKET_MAX] = {
+	20, 40, 80, 160, 320
+};
+
+static void ta_compute_bw_derived(struct wlan_bw_stats *bandwidth_stats)
+{
+	uint64_t weighted_mhz = 0;
+	uint32_t max_packets = 0;
+	int bandwidth_idx;
+
+	if (!bandwidth_stats->usage_total) {
+		bandwidth_stats->usage_avg = 0;
+		bandwidth_stats->usage_max = 0;
+		return;
+	}
+
+	for (bandwidth_idx = 0;
+	     bandwidth_idx < WLAN_EXT_RATE_LINK_BW_BUCKET_MAX;
+	     bandwidth_idx++) {
+		weighted_mhz +=
+			(uint64_t)bandwidth_stats->usage_counter[bandwidth_idx] *
+			bw_mhz[bandwidth_idx];
+		if (bandwidth_stats->usage_counter[bandwidth_idx] > max_packets)
+			max_packets =
+				bandwidth_stats->usage_counter[bandwidth_idx];
+	}
+
+	/* Export the actual weighted MHz value, never the internal BW enum. */
+	uint64_t avg_mhz = weighted_mhz;
+	do_div(avg_mhz, bandwidth_stats->usage_total);
+	bandwidth_stats->usage_avg = (uint16_t)avg_mhz;
+	bandwidth_stats->usage_max =
+		(uint16_t)(max_packets * 100 / bandwidth_stats->usage_total);
+}
+
+static void ta_compute_punc_bw_derived(struct wlan_punc_bw_stats *punc_stats)
+{
+	uint64_t weighted_mhz = 0;
+	uint64_t avg_punc_mhz = 0;
+	uint32_t total_packets = 0;
+	uint32_t max_packets = 0;
+	int puncture_idx;
+
+	for (puncture_idx = 0;
+	     puncture_idx < WLAN_EXT_RATE_LINK_PUNC_BW_MAX;
+	     puncture_idx++) {
+		total_packets += punc_stats->usage_packets[puncture_idx];
+		weighted_mhz +=
+			(uint64_t)punc_stats->usage_packets[puncture_idx] *
+			punc_mhz[puncture_idx];
+		if (punc_stats->usage_packets[puncture_idx] > max_packets)
+			max_packets = punc_stats->usage_packets[puncture_idx];
+	}
+
+	if (!total_packets) {
+		punc_stats->usage_avg = 0;
+		punc_stats->usage_max = 0;
+		return;
+	}
+
+	avg_punc_mhz = weighted_mhz;
+	do_div(avg_punc_mhz, total_packets);
+	punc_stats->usage_avg = (uint16_t)avg_punc_mhz;
+	punc_stats->usage_max =
+		(uint8_t)(max_packets * 100 / total_packets);
+}
+
+/* TX link: BW, puncturing, packet-error rate, RSSI and SNR. */
+static void ta_compute_tx_link_derived(struct wlan_tx_link_stats *link_stats)
+{
+	uint64_t total_mpdus;
+
+	if (link_stats->num_ppdus) {
+		link_stats->phy_rate_actual_su =
+			DP_ATH_RATE_OUT(link_stats->phy_rate_lpf_avg_su);
+		link_stats->phy_rate_actual_mu =
+			DP_ATH_RATE_OUT(link_stats->phy_rate_lpf_avg_mu);
+	}
+	ta_compute_bw_derived(&link_stats->bw);
+
+	/* PER is the failed-MPDU fraction of all attempted MPDUs.  A
+	 * successful MPDU is not the denominator by itself; doing that can
+	 * produce values greater than 100% (for example 27 failed / 25
+	 * successful = 108%).
+	 */
+	total_mpdus = (uint64_t)link_stats->mpdu_success +
+		      (uint64_t)link_stats->mpdu_failed;
+	link_stats->pkt_error_rate = total_mpdus ?
+		(uint8_t)div_u64((uint64_t)link_stats->mpdu_failed * 100,
+				 total_mpdus) : 0;
+
+	ta_compute_punc_bw_derived(&link_stats->punc_bw);
+
+	link_stats->ack_rssi_avg = link_stats->has_ack_rssi ?
+		((int32_t)ewma_ack_rssi_read(&link_stats->ack_rssi_ewma) >> 8) -
+		WLAN_RSSI_EWMA_OFFSET : 0;
+	link_stats->ack_snr_avg = link_stats->has_ack_snr ?
+		(int32_t)ewma_ack_snr_read(&link_stats->ack_snr_ewma) : 0;
+}
+
+/* RX link: BW, puncturing, packet-error rate, RSSI and SNR. */
+static void ta_compute_rx_link_derived(struct wlan_rx_link_stats *link_stats)
+{
+	if (link_stats->num_ppdus) {
+		link_stats->phy_rate_actual_su =
+			DP_ATH_RATE_OUT(link_stats->phy_rate_lpf_avg_su);
+		link_stats->phy_rate_actual_mu =
+			DP_ATH_RATE_OUT(link_stats->phy_rate_lpf_avg_mu);
+	}
+	ta_compute_bw_derived(&link_stats->bw);
+
+	/*
+	 * Preserve the existing RX metric contract: mpdu_retries is the
+	 * retry population reported by the monitor and num_mpdus is the
+	 * received-MPDU population.  This path intentionally does not use the
+	 * Wi-Fi 8 hardware success_ppdu_count counter.
+	 */
+	if (link_stats->num_mpdus)
+		link_stats->pkt_error_rate =
+			(uint8_t)(link_stats->mpdu_retries * 100 /
+				  link_stats->num_mpdus);
+	else
+		link_stats->pkt_error_rate = 0;
+
+	ta_compute_punc_bw_derived(&link_stats->punc_bw);
+
+	link_stats->su_rssi_avg = link_stats->has_su_rssi ?
+		((int32_t)ewma_su_rssi_read(&link_stats->su_rssi_ewma) >> 8) -
+		WLAN_RSSI_EWMA_OFFSET : 0;
+	link_stats->su_snr_avg = link_stats->has_su_snr ?
+		(int32_t)ewma_su_snr_read(&link_stats->su_snr_ewma) : 0;
+}
+
+/* Build the compact TX-link payload exported to userspace. */
+static void
+ta_build_tx_link_wire(const struct wlan_tx_link_stats *link_stats,
+		      struct wlan_tx_link_stats_wire *wire_stats)
+{
+	memset(wire_stats, 0, sizeof(*wire_stats));
+	wire_stats->bytes = link_stats->bytes;
+	wire_stats->num_ppdus = link_stats->num_ppdus;
+	wire_stats->phy_rate_lpf_avg_su = link_stats->phy_rate_lpf_avg_su;
+	wire_stats->phy_rate_actual_su = link_stats->phy_rate_actual_su;
+	wire_stats->phy_rate_lpf_avg_mu = link_stats->phy_rate_lpf_avg_mu;
+	wire_stats->phy_rate_actual_mu = link_stats->phy_rate_actual_mu;
+	wire_stats->ofdma_usage = link_stats->ofdma_usage;
+	wire_stats->mu_mimo_usage = link_stats->mu_mimo_usage;
+	wire_stats->bw = link_stats->bw;
+	wire_stats->punc_bw = link_stats->punc_bw;
+	wire_stats->mpdu_failed = link_stats->mpdu_failed;
+	wire_stats->mpdu_success = link_stats->mpdu_success;
+	wire_stats->pkt_error_rate = link_stats->pkt_error_rate;
+	wire_stats->ack_rssi_avg = link_stats->ack_rssi_avg;
+	wire_stats->ack_snr_avg = link_stats->ack_snr_avg;
+}
+
+/* Build the compact RX-link payload exported to userspace. */
+static void
+ta_build_rx_link_wire(const struct wlan_rx_link_stats *link_stats,
+		      struct wlan_rx_link_stats_wire *wire_stats)
+{
+	memset(wire_stats, 0, sizeof(*wire_stats));
+	wire_stats->bytes = link_stats->bytes;
+	wire_stats->num_ppdus = link_stats->num_ppdus;
+	wire_stats->phy_rate_lpf_avg_su = link_stats->phy_rate_lpf_avg_su;
+	wire_stats->phy_rate_actual_su = link_stats->phy_rate_actual_su;
+	wire_stats->phy_rate_lpf_avg_mu = link_stats->phy_rate_lpf_avg_mu;
+	wire_stats->phy_rate_actual_mu = link_stats->phy_rate_actual_mu;
+	wire_stats->ofdma_usage = link_stats->ofdma_usage;
+	wire_stats->mu_mimo_usage = link_stats->mu_mimo_usage;
+	wire_stats->bw = link_stats->bw;
+	wire_stats->punc_bw = link_stats->punc_bw;
+	wire_stats->mpdu_retries = link_stats->mpdu_retries;
+	wire_stats->num_mpdus = link_stats->num_mpdus;
+	wire_stats->mpdu_fcs_err = link_stats->mpdu_fcs_err;
+	wire_stats->pkt_error_rate = link_stats->pkt_error_rate;
+	wire_stats->su_rssi_avg = link_stats->su_rssi_avg;
+	wire_stats->su_snr_avg = link_stats->su_snr_avg;
+}
+
+/* Average-rate entry: avg_mbps, signed driver signal average, psr. */
+static void
+ta_compute_rate_avg_derived(struct wlan_rate_avg *average_stats)
+{
+	uint64_t mbps = 0;
+	uint64_t success_rate = 0;
+
+	if (average_stats->num_ppdu) {
+		mbps = average_stats->sum_mbps;
+		success_rate = (uint64_t)average_stats->num_ppdu_success * 100;
+
+		do_div(mbps, average_stats->num_ppdu);
+		average_stats->avg_mbps = (uint32_t)mbps;
+
+		do_div(success_rate, average_stats->num_ppdu);
+		average_stats->psr = (uint8_t)success_rate;
+	} else {
+		average_stats->avg_mbps = 0;
+		average_stats->psr = 0;
+	}
+	average_stats->avg_snr = average_stats->num_snr ?
+		(int32_t)(average_stats->sum_snr /
+			  (int32_t)average_stats->num_snr) : 0;
+}
+
+/*
+ * Sojourn: aggregate each TID across rings and combine the driver EWMAs.
+ */
+static void
+ta_compute_sojourn_agg(const struct wlan_peer_sojourn_stats *sojourn_stats,
+			struct wlan_peer_sojourn_agg_snap *aggregate_stats)
+{
+	int tid;
+	int ring;
+	struct ewma_sojourn_agg avg_sojourn[ATH12K_SOJOURN_TID_MAX];
+
+	memset(aggregate_stats, 0, sizeof(*aggregate_stats));
+	for (tid = 0; tid < ATH12K_SOJOURN_TID_MAX; tid++) {
+		ewma_sojourn_agg_init(&avg_sojourn[tid]);
+		for (ring = 0; ring < ATH12K_SOJOURN_RING_MAX; ring++) {
+			aggregate_stats->tid_agg[tid].sum_sojourn_msdu +=
+				sojourn_stats->tid_stats[tid][ring].sum_sojourn_msdu;
+			aggregate_stats->tid_agg[tid].num_msdus +=
+				sojourn_stats->tid_stats[tid][ring].num_msdus;
+			ewma_sojourn_agg_add(&avg_sojourn[tid],
+				sojourn_stats->tid_stats[tid][ring].avg_sojourn_msdu);
+		}
+		if (aggregate_stats->tid_agg[tid].num_msdus)
+			aggregate_stats->tid_agg[tid].avg_sojourn_msdu =
+				ewma_sojourn_agg_read(&avg_sojourn[tid]);
+	}
+}
+
+/* Build the compact RX-rate payload before sending it to userspace:
+ * 1. Decode the signed RSSI EWMA into dBm.
+ * 2. Clamp invalid MSDU counts reported by hardware.
+ * 3. Export each positive per-chain/per-band SNR EWMA as an s8 value.
+ */
+static void
+ta_build_rx_rate_wire(struct wlan_peer_rx_rate_stats *rx_stats,
+		      struct wlan_peer_rx_rate_stats_wire *wire_stats)
+{
+	struct wlan_rx_rate_stats_slot *rate_slot;
+	struct wlan_rx_rate_stats_wire_slot *wire_slot;
+	int rate_idx;
+	int chain_idx;
+	int band_idx;
+
+	memset(wire_stats, 0, sizeof(*wire_stats));
+	wire_stats->cur_rate = rx_stats->cur_rate;
+	wire_stats->cur_cache_idx = rx_stats->cur_cache_idx;
+
+	for (rate_idx = 0; rate_idx < WLAN_EXT_RATE_LINK_CACHE_SIZE;
+	     rate_idx++) {
+		rate_slot = &rx_stats->slots[rate_idx];
+		wire_slot = &wire_stats->slots[rate_idx];
+
+		if (!rate_slot->num_ppdus)
+			continue;
+
+		wire_slot->ratecode = rate_slot->ratecode;
+		wire_slot->rate = rate_slot->rate;
+		wire_slot->num_bytes = rate_slot->num_bytes;
+		wire_slot->num_msdus = rate_slot->num_msdus;
+		wire_slot->num_mpdus = rate_slot->num_mpdus;
+		wire_slot->num_ppdus = rate_slot->num_ppdus;
+		wire_slot->num_retries = rate_slot->num_retries;
+		wire_slot->num_sgi = rate_slot->num_sgi;
+
+		wire_slot->avg_rssi =
+			((int32_t)ewma_avg_rssi_read(
+				&rate_slot->avg_rssi_ewma) >> 8) -
+			WLAN_RSSI_EWMA_OFFSET;
+		wire_slot->avg_snr = (int32_t)ewma_avg_snr_read(
+			&rate_slot->avg_snr_ewma);
+
+		if (wire_slot->num_msdus > (uint32_t)wire_slot->num_mpdus *
+			    WLAN_AMSDU_MAX_SUBFRAMES)
+			wire_slot->num_msdus = wire_slot->num_mpdus;
+
+		for (chain_idx = 0;
+		     chain_idx < WLAN_EXT_RATE_LINK_SNR_ANT_MAX;
+		     chain_idx++) {
+			for (band_idx = 0;
+			     band_idx < WLAN_EXT_RATE_LINK_SNR_BW_SUBBAND_MAX;
+			     band_idx++) {
+				wire_slot->snr_chain[chain_idx][band_idx] =
+					(s8)ewma_snr_chain_read(
+						&rate_slot->snr_chain_ewma
+							[chain_idx][band_idx]);
+			}
+		}
+	}
+}
+
+static bool
+ta_tx_rate_has_data(const struct wlan_peer_tx_rate_stats *tx_rate_stats)
+{
+	int cache_idx;
+
+	if (!tx_rate_stats)
+		return false;
+
+	for (cache_idx = 0; cache_idx < WLAN_EXT_RATE_LINK_CACHE_SIZE;
+	     cache_idx++)
+		if (tx_rate_stats->slots[cache_idx].ratecode !=
+		    WLAN_EXT_RATE_LINK_INVALID_CACHE_IDX)
+			return true;
+
+	return false;
+}
+
+static bool
+ta_rx_rate_has_data(const struct wlan_peer_rx_rate_stats *rx_rate_stats)
+{
+	int cache_idx;
+
+	if (!rx_rate_stats)
+		return false;
+
+	for (cache_idx = 0; cache_idx < WLAN_EXT_RATE_LINK_CACHE_SIZE;
+	     cache_idx++)
+		if (rx_rate_stats->slots[cache_idx].ratecode !=
+		    WLAN_EXT_RATE_LINK_INVALID_CACHE_IDX)
+			return true;
+
+	return false;
+}
+
+static bool ta_avg_rate_has_data(
+	const struct wlan_rate_avg avg_tx[WLAN_EXT_RATE_LINK_PPDU_TYPE_MAX],
+	const struct wlan_rate_avg avg_rx[WLAN_EXT_RATE_LINK_PPDU_TYPE_MAX])
+{
+	int ppdu_type;
+
+	for (ppdu_type = 0;
+	     ppdu_type < WLAN_EXT_RATE_LINK_PPDU_TYPE_MAX;
+	     ppdu_type++)
+		if (avg_tx[ppdu_type].num_ppdu || avg_rx[ppdu_type].num_ppdu)
+			return true;
+
+	return false;
+}
+
+static bool ta_sojourn_agg_has_data(
+	const struct wlan_peer_sojourn_agg_snap *aggregate_stats)
+{
+	int tid;
+
+	for (tid = 0; tid < ATH12K_SOJOURN_TID_MAX; tid++)
+		if (aggregate_stats->tid_agg[tid].num_msdus)
+			return true;
+
+	return false;
+}
+
+/* Raw NL flush send — takes the peer identity fields directly instead of a
+ * struct agent_peer_db, so it can be used both from the normal flush path and
+ * from the disconnect deferred-flush path (where the peer_db is already gone).
+ * Must run in a sleepable context (GFP_KERNEL alloc inside).
+ */
+static void ta_send_nl_flush_raw(struct wiphy *wiphy, const uint8_t *mac,
+				 uint64_t cookie, uint32_t cache_type,
+				 void *data, uint32_t data_len)
+{
+	struct sk_buff *skb;
+	int total_len;
+
+	if (!wiphy || !mac || !data || !data_len)
+		return;
+
+	total_len = nla_total_size(sizeof(uint32_t))   /* cache type */
+		  + nla_total_size(ETH_ALEN)            /* peer mac */
+		  + nla_total_size(data_len)            /* stats data */
+		  + nla_total_size_64bit(sizeof(uint64_t)); /* cookie */
+
+	skb = cfg80211_vendor_event_alloc(wiphy, NULL, total_len,
+					  QCA_NL80211_VENDOR_SUBCMD_PEER_STATS_FLUSH_INDEX,
+					  GFP_KERNEL);
+	if (!skb)
+		return;
+
+	if (nla_put_u32(skb, QCA_WLAN_VENDOR_ATTR_PEER_STATS_CACHE_TYPE,
+			cache_type) ||
+	    nla_put(skb, QCA_WLAN_VENDOR_ATTR_PEER_STATS_CACHE_PEER_MAC,
+		    ETH_ALEN, mac) ||
+	    nla_put(skb, QCA_WLAN_VENDOR_ATTR_PEER_STATS_CACHE_DATA,
+		    data_len, data) ||
+	    nla_put_u64_64bit(skb,
+			     QCA_WLAN_VENDOR_ATTR_PEER_STATS_CACHE_PEER_COOKIE,
+			     cookie,
+			     QCA_WLAN_VENDOR_ATTR_PEER_STATS_CACHE_PAD)) {
+		nlmsg_free(skb);
+		return;
+	}
+
+	cfg80211_vendor_event(skb, GFP_KERNEL);
+}
+
+static void ta_send_nl_flush(struct agent_peer_db *peer_db,
+			     uint32_t cache_type, void *data,
+			     uint32_t data_len)
+{
+	if (!peer_db)
+		return;
+
+	ta_send_nl_flush_raw(peer_db->wiphy, peer_db->peer_mac_addr,
+			     peer_db->peer_cookie, cache_type, data, data_len);
+}
+
+/* Flush work handler — process context, GFP_KERNEL safe */
+
+/* Flush TX rate cache and sojourn stats */
+static void ta_flush_tx_rate_sojourn(struct agent_peer_db *peer_db)
+{
+	struct wlan_peer_tx_rate_stats tx_rate_snapshot;
+	struct wlan_peer_sojourn_agg_snap sojourn_snapshot;
+	bool have_tx_rate = false;
+	bool have_sojourn = false;
+	int cache_idx;
+
+	/* Serialize this primary-owner decision with sojourn migration. */
+	spin_lock_bh(&g_agent_obj.agent_lock);
+	spin_lock_bh(&peer_db->ext_rate_link_lock);
+	if (peer_db->tx_rate_stats) {
+		tx_rate_snapshot = *peer_db->tx_rate_stats;
+		have_tx_rate = ta_tx_rate_has_data(&tx_rate_snapshot);
+		ta_print_debug("flush TX rate type=1 peer_id=%u cur_rate=%u\n",
+			       peer_db->peer_id,
+			       peer_db->tx_rate_stats->cur_rate);
+		memset(peer_db->tx_rate_stats, 0,
+		       sizeof(*peer_db->tx_rate_stats));
+		for (cache_idx = 0;
+		     cache_idx < WLAN_EXT_RATE_LINK_CACHE_SIZE;
+		     cache_idx++)
+			peer_db->tx_rate_stats->slots[cache_idx].ratecode =
+				WLAN_EXT_RATE_LINK_INVALID_CACHE_IDX;
+		peer_db->tx_rate_stats->cur_cache_idx = 0;
+	}
+	if (peer_db->is_primary_link && peer_db->sojourn) {
+		ta_compute_sojourn_agg(peer_db->sojourn,
+				       &sojourn_snapshot);
+		have_sojourn =
+			ta_sojourn_agg_has_data(&sojourn_snapshot);
+		memset(peer_db->sojourn->tid_stats, 0,
+		       sizeof(peer_db->sojourn->tid_stats));
+	}
+	spin_unlock_bh(&peer_db->ext_rate_link_lock);
+	spin_unlock_bh(&g_agent_obj.agent_lock);
+
+	if (have_tx_rate)
+		ta_send_nl_flush(peer_db, EXT_RATE_LINK_TYPE_TX_RATE,
+				 &tx_rate_snapshot,
+				 sizeof(tx_rate_snapshot));
+	if (have_sojourn) {
+		ta_print_debug("flush sojourn type=3 peer_id=%u tid0: avg=%u sum=%u num=%u\n",
+			       peer_db->peer_id,
+			       sojourn_snapshot.tid_agg[0].avg_sojourn_msdu,
+			       sojourn_snapshot.tid_agg[0].sum_sojourn_msdu,
+			       sojourn_snapshot.tid_agg[0].num_msdus);
+		ta_send_nl_flush_raw(peer_db->wiphy,
+				     peer_db->peer_mac_addr,
+				     peer_db->peer_cookie,
+				     EXT_RATE_LINK_TYPE_SOJOURN,
+				     &sojourn_snapshot,
+				     sizeof(sojourn_snapshot));
+	}
+}
+
+/* Flush RX rate cache */
+static void ta_flush_rx_rate(struct agent_peer_db *peer_db)
+{
+	struct wlan_peer_rx_rate_stats *rx_rate_snapshot = NULL;
+	struct wlan_peer_rx_rate_stats_wire *rx_rate_wire = NULL;
+	bool have_rx_rate = false;
+	int cache_idx;
+
+	rx_rate_snapshot = kmalloc(sizeof(*rx_rate_snapshot), GFP_KERNEL);
+
+	if (rx_rate_snapshot) {
+		spin_lock_bh(&peer_db->ext_rate_link_lock);
+		/*
+		 * Re-check under lock — may have been freed by
+		 * peer_destroy_handler() between the unlocked check
+		 * above and taking the lock here.
+		 */
+		if (peer_db->rx_rate_stats) {
+			*rx_rate_snapshot = *peer_db->rx_rate_stats;
+			have_rx_rate =
+				ta_rx_rate_has_data(rx_rate_snapshot);
+			memset(peer_db->rx_rate_stats, 0,
+			       sizeof(*peer_db->rx_rate_stats));
+			for (cache_idx = 0;
+			     cache_idx < WLAN_EXT_RATE_LINK_CACHE_SIZE;
+			     cache_idx++)
+				peer_db->rx_rate_stats->slots
+					[cache_idx].ratecode =
+					WLAN_EXT_RATE_LINK_INVALID_CACHE_IDX;
+			peer_db->rx_rate_stats->cur_cache_idx = 0;
+		}
+		spin_unlock_bh(&peer_db->ext_rate_link_lock);
+		if (have_rx_rate) {
+			rx_rate_wire =
+				kmalloc(sizeof(*rx_rate_wire), GFP_KERNEL);
+			if (!rx_rate_wire) {
+				pr_err("TA_RATE_FLUSH: RX wire allocation failed peer_id=%u\n",
+				       peer_db->peer_id);
+			} else {
+				ta_build_rx_rate_wire(rx_rate_snapshot,
+						  rx_rate_wire);
+				ta_send_nl_flush(
+					peer_db,
+					EXT_RATE_LINK_TYPE_RX_RATE,
+					rx_rate_wire,
+					sizeof(*rx_rate_wire));
+				kfree(rx_rate_wire);
+				rx_rate_wire = NULL;
+			}
+		}
+		kfree(rx_rate_snapshot);
+	}
+}
+
+/* Flush TX link stats */
+static void ta_flush_tx_link(struct agent_peer_db *peer_db)
+{
+	struct wlan_tx_link_stats tx_link_snapshot;
+	struct wlan_tx_link_stats_wire tx_link_wire;
+
+	spin_lock_bh(&peer_db->ext_rate_link_lock);
+	ta_compute_tx_link_derived(&peer_db->tx_link);
+	ta_print_debug("flush TX link type=4 peer_id=%u bytes=%llu ppdus=%u rate_su=%u rate_mu=%u per=%u%% ofdma=%u mu_mimo=%u\n",
+		       peer_db->peer_id,
+		       peer_db->tx_link.bytes,
+		       peer_db->tx_link.num_ppdus,
+		       peer_db->tx_link.phy_rate_actual_su,
+		       peer_db->tx_link.phy_rate_actual_mu,
+		       peer_db->tx_link.pkt_error_rate,
+		       peer_db->tx_link.ofdma_usage,
+		       peer_db->tx_link.mu_mimo_usage);
+	tx_link_snapshot = peer_db->tx_link;
+	memset(&peer_db->tx_link, 0, sizeof(peer_db->tx_link));
+	spin_unlock_bh(&peer_db->ext_rate_link_lock);
+	if (tx_link_snapshot.num_ppdus) {
+		ta_build_tx_link_wire(&tx_link_snapshot, &tx_link_wire);
+		ta_send_nl_flush(peer_db, EXT_RATE_LINK_TYPE_TX_LINK,
+				 &tx_link_wire, sizeof(tx_link_wire));
+	}
+}
+
+/* Flush RX link stats */
+static void ta_flush_rx_link(struct agent_peer_db *peer_db)
+{
+	struct wlan_rx_link_stats rx_link_snapshot;
+	struct wlan_rx_link_stats_wire rx_link_wire;
+
+	spin_lock_bh(&peer_db->ext_rate_link_lock);
+	ta_compute_rx_link_derived(&peer_db->rx_link);
+	rx_link_snapshot = peer_db->rx_link;
+	memset(&peer_db->rx_link, 0, sizeof(peer_db->rx_link));
+	spin_unlock_bh(&peer_db->ext_rate_link_lock);
+	if (rx_link_snapshot.num_ppdus) {
+		ta_build_rx_link_wire(&rx_link_snapshot, &rx_link_wire);
+		ta_send_nl_flush(peer_db, EXT_RATE_LINK_TYPE_RX_LINK,
+				 &rx_link_wire, sizeof(rx_link_wire));
+	}
+}
+
+/* Flush average rate stats */
+static void ta_flush_avg_rate(struct agent_peer_db *peer_db)
+{
+	struct {
+		struct wlan_rate_avg tx[WLAN_EXT_RATE_LINK_PPDU_TYPE_MAX];
+		struct wlan_rate_avg rx[WLAN_EXT_RATE_LINK_PPDU_TYPE_MAX];
+	} average_snapshot;
+	bool have_average = false;
+	int average_idx;
+
+	spin_lock_bh(&peer_db->ext_rate_link_lock);
+	for (average_idx = 0;
+	     average_idx < WLAN_EXT_RATE_LINK_PPDU_TYPE_MAX;
+	     average_idx++) {
+		ta_compute_rate_avg_derived(
+			&peer_db->avg_tx[average_idx]);
+		ta_compute_rate_avg_derived(
+			&peer_db->avg_rx[average_idx]);
+	}
+	memcpy(average_snapshot.tx, peer_db->avg_tx,
+	       sizeof(peer_db->avg_tx));
+	memcpy(average_snapshot.rx, peer_db->avg_rx,
+	       sizeof(peer_db->avg_rx));
+	have_average = ta_avg_rate_has_data(average_snapshot.tx,
+					    average_snapshot.rx);
+	memset(peer_db->avg_tx, 0, sizeof(peer_db->avg_tx));
+	memset(peer_db->avg_rx, 0, sizeof(peer_db->avg_rx));
+	spin_unlock_bh(&peer_db->ext_rate_link_lock);
+	if (have_average)
+		ta_send_nl_flush(peer_db, EXT_RATE_LINK_TYPE_AVG_RATE,
+				 &average_snapshot,
+				 sizeof(average_snapshot));
+}
+
+static void ta_ext_rate_link_flush_work_fn(struct work_struct *work)
+{
+	struct agent_peer_db *peer_db =
+		container_of(work, struct agent_peer_db, ext_rate_link_flush_work);
+	uint32_t flush_mask;
+	uint32_t pending_flush_mask;
+
+	spin_lock_bh(&peer_db->ext_rate_link_lock);
+	flush_mask = peer_db->ext_rate_link_flush_mask;
+	peer_db->ext_rate_link_flush_mask = 0;
+	spin_unlock_bh(&peer_db->ext_rate_link_lock);
+
+	ta_print_debug("flush start peer_id=%u mask=0x%x is_primary=%d\n",
+		       peer_db->peer_id, flush_mask,
+		       peer_db->is_primary_link);
+
+	if (flush_mask & EXT_RATE_LINK_FLUSH_TX_RATE && peer_db->tx_rate_stats)
+		ta_flush_tx_rate_sojourn(peer_db);
+	if (flush_mask & EXT_RATE_LINK_FLUSH_RX_RATE && peer_db->rx_rate_stats)
+		ta_flush_rx_rate(peer_db);
+	if (flush_mask & EXT_RATE_LINK_FLUSH_TX_LINK)
+		ta_flush_tx_link(peer_db);
+	if (flush_mask & EXT_RATE_LINK_FLUSH_RX_LINK)
+		ta_flush_rx_link(peer_db);
+	if (flush_mask & EXT_RATE_LINK_FLUSH_AVG_RATE)
+		ta_flush_avg_rate(peer_db);
+
+	/*
+	 * A producer can set another bit while this work item is running. Its
+	 * queue_work() may observe this item as already pending/running, so make
+	 * sure those newly accumulated requests are not stranded.
+	 */
+	spin_lock_bh(&peer_db->ext_rate_link_lock);
+	pending_flush_mask = peer_db->ext_rate_link_flush_mask;
+	spin_unlock_bh(&peer_db->ext_rate_link_lock);
+	if (pending_flush_mask && ta_ext_rate_link_wq)
+		queue_work(ta_ext_rate_link_wq,
+			   &peer_db->ext_rate_link_flush_work);
+}
+
+/* Flush and reset all ext-rate/link statistics for every peer on a radio.
+ * The cfg80211 command can run in process context, but queue the existing
+ * worker so all netlink allocation and cache reset logic stays in one place.
+ */
+static void telemetry_ext_rate_link_stats_flush_radio(u8 soc_id, u8 pdev_id,
+					       struct wiphy *wiphy)
+{
+	struct agent_soc_db *psoc_db;
+	struct agent_pdev_db *pdev_db;
+	struct agent_peer_db *peer_db;
+	struct list_head *node;
+	u32 queued = 0;
+
+	if (!ta_ext_rate_link_wq || soc_id >= MAX_SOCS_DB ||
+	    pdev_id >= MAX_PDEV_LINKS_DB)
+		return;
+
+	spin_lock_bh(&g_agent_obj.agent_lock);
+	psoc_db = &g_agent_obj.agent_db.psoc_db[soc_id];
+	if (!psoc_db->psoc_obj_ptr)
+		goto unlock_agent;
+
+	pdev_db = &psoc_db->pdev_db[pdev_id];
+	if (!pdev_db->pdev_obj_ptr)
+		goto unlock_agent;
+
+	spin_lock_bh(&pdev_db->peer_db_lock);
+	list_for_each(node, &pdev_db->peer_db_list) {
+		peer_db = list_entry(node, struct agent_peer_db, node);
+		if (!peer_db->ext_rate_link_enabled)
+			continue;
+
+		spin_lock_bh(&peer_db->ext_rate_link_lock);
+		peer_db->ext_rate_link_flush_mask |= EXT_RATE_LINK_FLUSH_ALL;
+		if (!peer_db->wiphy)
+			peer_db->wiphy = wiphy;
+		spin_unlock_bh(&peer_db->ext_rate_link_lock);
+
+		queue_work(ta_ext_rate_link_wq,
+			   &peer_db->ext_rate_link_flush_work);
+		queued++;
+	}
+	spin_unlock_bh(&pdev_db->peer_db_lock);
+
+unlock_agent:
+	spin_unlock_bh(&g_agent_obj.agent_lock);
+
+	/*
+	 * cfgtool expects the selected radio's caches to be reset when the
+	 * command returns, not at some later scheduler opportunity.
+	 */
+	if (queued)
+		flush_workqueue(ta_ext_rate_link_wq);
+}
+
+/* TX rate cache 3-step lookup + accumulate */
 static void ta_tx_update_rate_cache(struct agent_peer_db *peer_db,
 				    const struct ath12k_tx_ppdu_user_stats *user_stats)
 {
