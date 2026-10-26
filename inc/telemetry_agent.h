@@ -318,9 +318,9 @@ struct wlan_tx_link_stats_wire {
 	struct wlan_punc_bw_stats punc_bw;
 	uint32_t mpdu_failed;
 	uint32_t mpdu_success;
-	uint8_t  pkt_error_rate;
 	int32_t  ack_rssi_avg;
 	int32_t  ack_snr_avg;
+	uint8_t  pkt_error_rate;
 };
 
 struct wlan_rx_link_stats_wire {
@@ -337,9 +337,9 @@ struct wlan_rx_link_stats_wire {
 	uint32_t mpdu_retries;
 	uint32_t num_mpdus;
 	uint32_t mpdu_fcs_err;
-	uint8_t  pkt_error_rate;
 	int32_t  su_rssi_avg;
 	int32_t  su_snr_avg;
+	uint8_t  pkt_error_rate;
 };
 
 /*

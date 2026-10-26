@@ -1396,26 +1396,47 @@ ta_build_rx_link_wire(const struct wlan_rx_link_stats *link_stats,
 	wire_stats->su_snr_avg = link_stats->su_snr_avg;
 }
 
+/* Calculate MPDU success rate using the TX or RX counter semantics. */
+static uint32_t
+ta_compute_psr(const struct wlan_rate_avg *average_stats, bool is_tx)
+{
+	uint64_t success;
+	uint64_t total;
+
+	if (is_tx) {
+		/* TX num_retry contains failed MPDU attempts. */
+		success = average_stats->num_mpdu;
+		total = average_stats->num_mpdu + average_stats->num_retry;
+	} else {
+		/* RX num_retry is a subset of the received MPDU population. */
+		total = average_stats->num_mpdu;
+		success = total > average_stats->num_retry ?
+			total - average_stats->num_retry : 0;
+	}
+
+	if (!total)
+		return 0;
+
+	/* Round to the nearest whole percentage. */
+	return (uint32_t)div_u64(success * 100 + total / 2, total);
+}
+
 /* Average-rate entry: avg_mbps, signed driver signal average, psr. */
 static void
-ta_compute_rate_avg_derived(struct wlan_rate_avg *average_stats)
+ta_compute_rate_avg_derived(struct wlan_rate_avg *average_stats, bool is_tx)
 {
 	uint64_t mbps = 0;
-	uint64_t success_rate = 0;
 
 	if (average_stats->num_ppdu) {
 		mbps = average_stats->sum_mbps;
-		success_rate = (uint64_t)average_stats->num_ppdu_success * 100;
 
 		do_div(mbps, average_stats->num_ppdu);
 		average_stats->avg_mbps = (uint32_t)mbps;
-
-		do_div(success_rate, average_stats->num_ppdu);
-		average_stats->psr = (uint8_t)success_rate;
 	} else {
 		average_stats->avg_mbps = 0;
-		average_stats->psr = 0;
 	}
+
+	average_stats->psr = ta_compute_psr(average_stats, is_tx);
 	average_stats->avg_snr = average_stats->num_snr ?
 		(int32_t)(average_stats->sum_snr /
 			  (int32_t)average_stats->num_snr) : 0;
@@ -1709,9 +1730,9 @@ ta_final_flush_peer(struct agent_peer_db *peer_db,
 		     average_idx < WLAN_EXT_RATE_LINK_PPDU_TYPE_MAX;
 		     average_idx++) {
 			ta_compute_rate_avg_derived(
-				&peer_db->avg_tx[average_idx]);
+				&peer_db->avg_tx[average_idx], true);
 			ta_compute_rate_avg_derived(
-				&peer_db->avg_rx[average_idx]);
+				&peer_db->avg_rx[average_idx], false);
 		}
 		memcpy(average_snapshot.tx, peer_db->avg_tx,
 		       sizeof(peer_db->avg_tx));
@@ -2040,9 +2061,9 @@ static void ta_flush_avg_rate(struct agent_peer_db *peer_db)
 	     average_idx < WLAN_EXT_RATE_LINK_PPDU_TYPE_MAX;
 	     average_idx++) {
 		ta_compute_rate_avg_derived(
-			&peer_db->avg_tx[average_idx]);
+			&peer_db->avg_tx[average_idx], true);
 		ta_compute_rate_avg_derived(
-			&peer_db->avg_rx[average_idx]);
+			&peer_db->avg_rx[average_idx], false);
 	}
 	memcpy(average_snapshot.tx, peer_db->avg_tx,
 	       sizeof(peer_db->avg_tx));
@@ -2396,7 +2417,7 @@ static void ta_tx_update_link_avg(
 	if (user_stats->succ_mpdu > 0)
 		average_stats->num_ppdu_success++;
 	average_stats->sum_mbps += user_stats->ratekbps / 1000;
-	if (!user_stats->is_mcast && user_stats->ppdu_snr) {
+	if (!user_stats->is_mcast && user_stats->ppdu_snr > 0) {
 		average_stats->sum_snr += (int32_t)user_stats->ppdu_snr;
 		average_stats->num_snr++;
 	}
