@@ -331,6 +331,11 @@ int telemetry_sawf_set_mov_avg_params(uint32_t packet,
 		return -1;
 	}
 
+	if (sawf_ctx->mov_avg.window) {
+		pr_sawf_err("moving avg window is already configured");
+		return -1;
+	}
+
 	sawf_ctx->mov_avg.packet = packet;
 	sawf_ctx->mov_avg.window = window;
 
