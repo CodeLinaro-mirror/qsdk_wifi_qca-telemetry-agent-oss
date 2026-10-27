@@ -437,6 +437,12 @@ void *telemetry_sawf_alloc_peer(void *soc, void *sawf_stats_ctx,
 	uint64_t *mov_window;
 	struct peer_sawf_queue *peer_msduq;
 
+	if (host_q_id >= SAWF_MAX_QUEUES) {
+		pr_sawf_err("host_q_id %d out of range (max %d)",
+			    host_q_id, SAWF_MAX_QUEUES);
+		return NULL;
+	}
+
 	peer_ctx = kzalloc(sizeof(struct telemetry_sawf_peer_ctx), GFP_ATOMIC);
 	if (!peer_ctx) {
 		pr_sawf_err("peer context allocation failed");
@@ -1327,6 +1333,10 @@ int telemetry_sawf_update_peer_delay(void *telemetry_ctx, uint8_t tid,
 		pr_sawf_err("SAWF peer ctx is null");
 		return -1;
 	}
+	if (queue >= SAWF_MAX_QUEUES) {
+		pr_sawf_err("queue %d out of range (max %d)", queue, SAWF_MAX_QUEUES);
+		return -1;
+	}
 	stats = &peer_ctx->stats[queue];
 
 	curr_success = pass - stats->delay.last_success;
@@ -1391,6 +1401,10 @@ int telemetry_sawf_update_peer_delay_mov_avg(void *telemetry_ctx,
 		pr_sawf_err("SAWF peer ctx is null");
 		return -1;
 	}
+	if (queue >= SAWF_MAX_QUEUES) {
+		pr_sawf_err("queue %d out of range (max %d)", queue, SAWF_MAX_QUEUES);
+		return -1;
+	}
 	stats = &peer_ctx->stats[queue];
 	delay = &stats->delay;
 	max_win = g_telemetry_sawf->mov_avg.window;
@@ -1442,6 +1456,10 @@ int telemetry_sawf_update_msdu_drop(void *telemetry_ctx,
 		pr_sawf_err("SAWF peer ctx is null");
 		return -1;
 	}
+	if (queue >= SAWF_MAX_QUEUES) {
+		pr_sawf_err("queue %d out of range (max %d)", queue, SAWF_MAX_QUEUES);
+		return -1;
+	}
 	stats = &peer_ctx->stats[queue];
 	msdu_drop = &stats->tx.msdu_drop;
 
@@ -1470,6 +1488,10 @@ int telemetry_sawf_get_rate(void *telemetry_ctx, uint8_t tid, uint8_t queue,
 		pr_sawf_err("SAWF peer ctx is null");
 		return -1;
 	}
+	if (queue >= SAWF_MAX_QUEUES) {
+		pr_sawf_err("queue %d out of range (max %d)", queue, SAWF_MAX_QUEUES);
+		return -1;
+	}
 	stats = &peer_ctx->stats[queue];
 
 	*egress_rate = stats->tx.throughput.eg_rate;
@@ -1486,6 +1508,10 @@ int telemetry_sawf_get_tx_rate(void *telemetry_ctx, uint8_t tid, uint8_t queue,
 	struct telemetry_sawf_stats *stats;
 	if (!peer_ctx) {
 		pr_sawf_err("SAWF peer ctx is null");
+		return -1;
+	}
+	if (queue >= SAWF_MAX_QUEUES) {
+		pr_sawf_err("queue %d out of range (max %d)", queue, SAWF_MAX_QUEUES);
 		return -1;
 	}
 	stats = &peer_ctx->stats[queue];
@@ -1506,6 +1532,10 @@ int telemetry_sawf_pull_mov_avg(void *telemetry_ctx, uint8_t tid, uint8_t queue,
 	struct telemetry_sawf_stats *stats;
 	if (!peer_ctx) {
 		pr_sawf_err("SAWF peer ctx is null");
+		return -1;
+	}
+	if (queue >= SAWF_MAX_QUEUES) {
+		pr_sawf_err("queue %d out of range (max %d)", queue, SAWF_MAX_QUEUES);
 		return -1;
 	}
 	stats = &peer_ctx->stats[queue];
