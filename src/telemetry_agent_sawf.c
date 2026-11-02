@@ -1600,14 +1600,11 @@ int telemetry_sawf_init_sla_timer(void)
 	timer_setup(&sawf_ctx->num_sec_timer,
 		    telemetry_detect_sla_num_sec, 0);
 
-	if (!find_first_bit(sawf_ctx->sla.sla_service_ids,
+	if (bitmap_empty(sawf_ctx->sla.sla_service_ids,
 			    SAWF_MAX_SVC_CLASS)) {
 		pr_sawf_dbg("SLA not configured for any service class");
 		return 0;
 	}
-
-	add_timer(&sawf_ctx->per_sec_timer);
-	add_timer(&sawf_ctx->num_sec_timer);
 
 	mod_timer(&sawf_ctx->per_sec_timer,
 		  jiffies + msecs_to_jiffies(1000));
@@ -1628,11 +1625,11 @@ int telemetry_sawf_free_sla_timer(void)
 	}
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
-        timer_delete(&sawf_ctx->per_sec_timer);
-        timer_delete(&sawf_ctx->num_sec_timer);
+        timer_delete_sync(&sawf_ctx->per_sec_timer);
+        timer_delete_sync(&sawf_ctx->num_sec_timer);
 #else
-        del_timer(&sawf_ctx->per_sec_timer);
-        del_timer(&sawf_ctx->num_sec_timer);
+        del_timer_sync(&sawf_ctx->per_sec_timer);
+        del_timer_sync(&sawf_ctx->num_sec_timer);
 #endif
 
 	return 0;
