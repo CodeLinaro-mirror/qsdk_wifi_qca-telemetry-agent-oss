@@ -2831,7 +2831,7 @@ static int ta_sojourn_stats_cb(struct notifier_block *nb,
 	list_for_each(node, &pdev_db->peer_db_list) {
 		candidate_peer = list_entry(node, struct agent_peer_db, node);
 
-		if (candidate_peer->peer_id == sojourn_stats->peer_id &&
+		if (candidate_peer->dp_peer_id == sojourn_stats->peer_id &&
 		    candidate_peer->peer_cookie == sojourn_stats->peer_cookie &&
 		    sojourn_stats->peer_cookie) {
 			source_peer = candidate_peer;
@@ -2988,6 +2988,7 @@ static int  telemetry_agent_peer_create_handler(void *arg, struct agent_peer_obj
 	peer_db->pdev_obj_ptr = peer_obj->pdev_back_pointer;
 	peer_db->peer_obj_ptr = peer_obj->peer_back_pointer;
 	peer_db->peer_id = peer_obj->peer_id;
+	peer_db->dp_peer_id = peer_obj->dp_peer_id;
 	peer_db->hw_link_id = peer_obj->hw_link_id;
 	memcpy(&peer_db->peer_mac_addr[0], &peer_obj->peer_mac_addr[0], 6);
 	memcpy(&peer_db->peer_mld_mac_addr[0],

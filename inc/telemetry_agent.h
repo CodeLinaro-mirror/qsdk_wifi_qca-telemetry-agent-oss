@@ -391,6 +391,7 @@ struct agent_peer_db {
 	void *pdev_obj_ptr;
 	void *psoc_obj_ptr;
 	uint16_t peer_id;
+	uint16_t dp_peer_id;
 	uint8_t hw_link_id;
 	uint8_t peer_mac_addr[6];
 	uint8_t peer_mld_mac_addr[6];
