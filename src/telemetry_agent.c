@@ -579,6 +579,13 @@ void telemetry_agent_notify_app_init(enum agent_notification_event event, int se
 #endif
 
 	ta_print_debug("Agent> %s event: %d for service %d \n", __func__, event, service_id);
+
+	if (service_id >= RM_MAX_SERVICE) {
+		ta_print_error("%s: service_id %d out of range (max %d)\n",
+			       __func__, service_id, RM_MAX_SERVICE);
+		return;
+	}
+
 	switch(event) {
 		case AGENT_NOTIFY_EVENT_INIT:
 			telemetry_agent_rm_get_service_data(service_id, service_data);
@@ -662,6 +669,13 @@ void telemetry_agent_dynamic_app_init_deinit_notify(
 	struct delayed_work *work_dynamic_init;
 
 	ta_print_debug("Agent> %s event: %d for service %d \n", __func__, event, service_id);
+
+	if (service_id >= RM_MAX_SERVICE) {
+		ta_print_error("%s: service_id %d out of range (max %d)\n",
+			       __func__, service_id, RM_MAX_SERVICE);
+		return;
+	}
+
 	switch(event) {
 		case AGENT_NOTIFY_EVENT_INIT:
 			telemetry_agent_rm_get_service_data(service_id, service_data);
